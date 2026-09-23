@@ -1,0 +1,181 @@
+server:
+  # 宿主机 8080 被同机的另一个服务占着，默认错开；要改走 SERVER_PORT
+  port: ${SERVER_PORT:18080}
+  shutdown: graceful
+
+spring:
+  application:
+    name: online-hospital
+
+  servlet:
+    multipart:
+      # 处方图片上传。这两个键与 app.ocr.max-image-bytes **共用同一个环境变量**，
+      # 所以不会出现「容器放行了 5MB、业务层按 1MB 拒掉」这种两边不一致的情况 ——
+      # 那不是两个旋钮，是同一个上限的两个执行点：容器这一层在进入控制器之前就拒掉，
+      # 根本轮不到业务层，也就没法给出可读的错误消息（见 GlobalExceptionHandler）。
+      max-file-size: ${OCR_MAX_IMAGE_BYTES:5242880}
+      max-request-size: ${OCR_MAX_IMAGE_BYTES:5242880}
+
+  datasource:
+    url: jdbc:mysql://${MYSQL_HOST:localhost}:${MYSQL_PORT:3306}/${MYSQL_DATABASE:online_hospital}?useUnicode=true&characterEncoding=UTF-8&autoReconnect=true&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
+    username: ${MYSQL_USER:root}
+    password: ${MYSQL_PASSWORD:root123}
+    hikari:
+      maximum-pool-size: 20
+      minimum-idle: 5
+      connection-timeout: 3000
+
+  jpa:
+    hibernate:
+      # 与既有项目一致：JPA 只做校验，表结构一律走 Flyway 手写迁移
+      ddl-auto: validate
+    open-in-view: false
+    properties:
+      hibernate:
+        jdbc:
+          time_zone: Asia/Shanghai
+
+  flyway:
+    enabled: true
+    baseline-on-migrate: true
+    locations: classpath:db/migration
+
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      timeout: 3000ms
+
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP:localhost:9092}
+    producer:
+      # acks=all + 幂等：重试时不会因重发而产生重复消息。它是这里唯一能开的一层
+      # 「不重复」保证 —— 业务写库与发消息之间仍然不是原子的（见 EventPublisher 的类注释）。
+      acks: all
+      retries: 3
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+      properties:
+        enable.idempotence: true
+        # 不写 __TypeId__ 头。消费端每个监听器显式声明自己期望的类型；
+        # 类型头是一条隐式契约 —— 生产端改个类名就能让消费端在运行期炸，编译期毫无提示。
+        spring.json.add.type.headers: false
+    consumer:
+      enable-auto-commit: false
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
+      properties:
+        spring.json.trusted.packages: "com.onlinehospital.*"
+    listener:
+      # 必须是 record，不能是 manual_immediate。
+      #
+      # 手动 ack 配 DefaultErrorHandler 是一个会吃掉消息的组合：错误处理器在监听器内部
+      # 完成重试与死信投递，之后**需要由代码自己 ack**；漏掉一次 ack，位移就不前进，
+      # 那条消息被无限重投 —— 表现为「某条消息一直处理不完」，而不是报错。
+      # record 模式下容器在处理成功后自动提交，正是我们要的语义，且没有这个出错面。
+      #
+      # 这一行是被读的：KafkaConsumerConfig 的三个容器工厂都从这里取 ack 模式。
+      ack-mode: record
+
+# 业务侧配置
+app:
+  security:
+    # 不配则每次启动随机生成，重启后 token 全失效（开发期可接受，启动会 WARN）
+    token-secret: ${TOKEN_SECRET:}
+    token-ttl-hours: 12
+  llm:
+    # key 只从环境变量读，绝不写进这个文件
+    api-key: ${DASHSCOPE_API_KEY:}
+    base-url: ${DASHSCOPE_BASE_URL:https://dashscope.aliyuncs.com/compatible-mode/v1}
+    # 关着 = 语义审方那一维直接报 ERROR（转人工），不是「静默通过」。
+    # 配了 key 却没打开这个开关会在启动时 WARN，见 LlmClient.warnAboutContradictoryConfig
+    enabled: ${LLM_ENABLED:false}
+    # 百炼的模型名。换模型只改这里；模型名写错的表现是 400，不会静默降级
+    model: ${LLM_MODEL:qwen-plus}
+    # 连接与读取超时共用（毫秒），也是**单次**尝试的超时（不含重试）。
+    # 不设 = 永远等，一次挂死的调用会占住审方线程 —— 表现是接口转圈而不是报错。
+    # 审方会给整个语义维度另设一份总预算，见 app.review.semantic-timeout-ms
+    #
+    # ⚠️ 8000 这个数**尚未用真模型实测过**。2026-09-23 两次跑校准探针（文本的
+    # SemanticLatencyProbeTest 与带图的 OcrModelProbeTest）账号都返回
+    # 403 AllocationQuota.FreeTierOnly（免费额度用尽），没拿到任何延迟样本。
+    # 它是按「一次 300 字提示词的同步问答」估的，不是量出来的 —— 换模型或换服务商后
+    # 必须重测。另外**带图调用从未量过**：图片让请求体大了一到两个数量级（base64 再涨三分之一），
+    # 8s 对视觉识别可能偏紧，而它的表现是识别恒定失败。校准方法见两个探针的类注释：
+    #   set -a; . ./.env; set +a; LLM_PROBE=1 mvn -o test -Dtest=SemanticLatencyProbeTest
+    #   set -a; . ./.env; set +a; LLM_PROBE=1 mvn -o test -Dtest=OcrModelProbeTest
+    timeout-ms: ${LLM_TIMEOUT_MS:8000}
+    # 失败后最多重试几次（不含首次）。只对 429/5xx/超时/连不上生效，4xx 与配置错不重试
+    max-retries: ${LLM_MAX_RETRIES:2}
+  registration:
+    # 号源：延迟队列回收的默认超时时长（分钟）
+    timeout-minutes: 15
+    recycle:
+      # 单轮回收的最大条数。延迟队列排出与分片扫描共用这个上限。
+      batch-size: 200
+      # 延迟队列回收失败后多久放回去重试（秒）。分片扫描路径不用它 —— 那条路本来就在按周期跑。
+      retry-delay-seconds: 60
+  review:
+    # 本地维度并行时的超时与并发上限
+    parallel-timeout-ms: 1500
+    max-concurrency: 8
+    # 语义维度（走模型）单独一份预算。必须 >= app.llm.timeout-ms，否则外层的取消
+    # 会在第一次模型调用完成之前就砍掉它 —— 表现是「语义审方恒定超时」，启动时会校验。
+    # 默认 10s 只容得下一次完整尝试 + 一点余量，重试基本用不上；要让重试真生效得提到单次超时的三倍
+    #
+    # ⚠️ 与 app.llm.timeout-ms 同一次未完成的校准：这两个值现在都只是「比 8s 多留 2s」的算术结果，
+    # 不是从延迟分布里取的。把上面那条探针跑出样本后再回来定这两个数。
+    semantic-timeout-ms: ${REVIEW_SEMANTIC_TIMEOUT_MS:10000}
+  ocr:
+    # 处方图片落盘目录。图片二进制不入库，库里只有相对这个目录的路径（image_ref）。
+    # 路径由内容的 sha256 决定，不含任何请求里的字符串。
+    storage-dir: ${OCR_STORAGE_DIR:./data/ocr-images}
+    # 单张图片的体积上限。与 spring.servlet.multipart.max-file-size 共用这个环境变量，
+    # 见那边的注释 —— 改这里就等于同时改了两处，不会出现两边不一致。
+    max-image-bytes: ${OCR_MAX_IMAGE_BYTES:5242880}
+    # 识别用的模型。**必须是一个视觉模型**（qwen-vl-plus / qwen-vl-max 之类）。
+    #
+    # ⚠️ 填成纯文本模型（qwen-plus 等）**不会报错**：图片分片被忽略，模型照着我们给的
+    # 提示词编一张处方出来，字段齐全、格式合法、看着完全合理。这是本模块唯一一处
+    # **不能靠失败发现**的配置错误 —— 别的配置错都会以 4xx/超时/解析失败的形式暴露。
+    # 所以：换模型之后必须跑一次真图验证（OcrModelProbeTest 的类注释里有命令），
+    # 它是唯一能证明「模型真的看见了这张图」的东西。
+    #
+    # ⚠️ 2026-09-23：这个默认值**还没被真模型验过**。探针写好了，第一次跑就撞上账号的
+    # 403 AllocationQuota.FreeTierOnly（免费额度用尽），一个样本都没拿到。
+    # 也就是说「qwen-vl-plus 确实是视觉模型、确实能读处方」在这台机器上仍是未验证的假设 ——
+    # 额度恢复后第一件事就是跑那条命令。
+    model: ${OCR_MODEL:qwen-vl-plus}
+
+xxl:
+  job:
+    # 关掉它不是「少跑几个任务」，是回收链整个不存在（没有 @Scheduled 兜底）。线上必须开。
+    enabled: ${XXL_JOB_ENABLED:false}
+    # 必须与调度中心的 xxl.job.accessToken 一致，否则注册被拒。
+    # 这里默认的就是上游出厂值 —— 真实环境必须用 XXL_JOB_ACCESS_TOKEN 换掉。
+    accessToken: ${XXL_JOB_ACCESS_TOKEN:default_token}
+    admin:
+      addresses: ${XXL_JOB_ADMIN:http://localhost:8081/xxl-job-admin}
+    executor:
+      appname: online-hospital-executor
+      # 留空则自动探测。多网卡机器（装了 Docker/WSL）探测到的可能不是调度中心能回连的那张网卡，
+      # 那时用 XXL_JOB_EXECUTOR_IP 指定宿主机 IP。
+      address: ${XXL_JOB_EXECUTOR_ADDRESS:}
+      ip: ${XXL_JOB_EXECUTOR_IP:}
+      port: 9999
+      logpath: ./logs/xxl-job
+      logretentiondays: 7
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      show-details: always
+
+logging:
+  level:
+    com.onlinehospital: debug
