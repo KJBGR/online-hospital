@@ -16,11 +16,23 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
 
+    # runner 默认是 UTC，而本项目的库是 +08:00：docker-compose.yml 给 MySQL 传了
+    # TZ: Asia/Shanghai 和 --default-time-zone=+08:00，JDBC URL 里也写着
+    # serverTimezone=Asia/Shanghai。于是一条「拿 LocalDateTime.now() 跟库里生成的值比」
+    # 的断言在开发机（Asia/Shanghai）上对、在 UTC runner 上差整整 8 小时。
+    # 2026-09-24 CI 第一次跑就是这么红的（PrescriptionOcrIntegrationTest）。
+    #
+    # 这里对齐 runner 的时区，而不是去改那条断言：应用假定 +08:00 是既成事实，
+    # CI 的职责是复现这个环境。反过来把断言改成时区无关，等于把「JVM 时区与库时区不一致」
+    # 这件事藏起来 —— 而那种不一致到了线上是真的会让时间字段对不上。
+    env:
+      TZ: Asia/Shanghai
+
     steps:
       - uses: actions/checkout@v4
 
       # Java 17 是 pom 里 <java.version> 的值；temurin + maven 缓存是 setup-java 的标准组合。
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           java-version: '17'
           distribution: temurin
