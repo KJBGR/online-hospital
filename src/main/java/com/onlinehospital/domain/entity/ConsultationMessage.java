@@ -3,7 +3,9 @@ package com.onlinehospital.domain.entity;
 import com.onlinehospital.domain.enums.MessageContentType;
 import com.onlinehospital.domain.enums.UserRole;
 import jakarta.persistence.*;
+import org.hibernate.annotations.Generated;
 import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.generator.EventType;
 import org.hibernate.type.SqlTypes;
 import lombok.Getter;
 import lombok.Setter;
@@ -43,6 +45,7 @@ public class ConsultationMessage {
     @Column(name = "client_msg_id", length = 64)
     private String clientMsgId;
 
+    @Generated(event = EventType.INSERT)
     @Column(name = "created_at", nullable = false, insertable = false, updatable = false)
     private LocalDateTime createdAt;
 }

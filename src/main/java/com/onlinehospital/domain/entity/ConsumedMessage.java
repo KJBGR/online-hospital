@@ -1,6 +1,8 @@
 package com.onlinehospital.domain.entity;
 
 import jakarta.persistence.*;
+import org.hibernate.annotations.Generated;
+import org.hibernate.generator.EventType;
 import lombok.Getter;
 import lombok.Setter;
 
@@ -32,6 +34,7 @@ public class ConsumedMessage {
     @Column(name = "consumer_group", nullable = false, length = 128)
     private String consumerGroup;
 
+    @Generated(event = EventType.INSERT)
     @Column(name = "consumed_at", nullable = false, insertable = false, updatable = false)
     private LocalDateTime consumedAt;
 }

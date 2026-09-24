@@ -3,7 +3,9 @@ package com.onlinehospital.domain.entity;
 import com.onlinehospital.domain.enums.NotificationCategory;
 import com.onlinehospital.domain.enums.UserRole;
 import jakarta.persistence.*;
+import org.hibernate.annotations.Generated;
 import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.generator.EventType;
 import org.hibernate.type.SqlTypes;
 import lombok.Getter;
 import lombok.Setter;
@@ -70,6 +72,7 @@ public class Notification {
     @Column(name = "read_at")
     private LocalDateTime readAt;
 
+    @Generated(event = EventType.INSERT)
     @Column(name = "created_at", nullable = false, insertable = false, updatable = false)
     private LocalDateTime createdAt;
 }

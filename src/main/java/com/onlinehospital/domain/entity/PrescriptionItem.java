@@ -1,6 +1,8 @@
 package com.onlinehospital.domain.entity;
 
 import jakarta.persistence.*;
+import org.hibernate.annotations.Generated;
+import org.hibernate.generator.EventType;
 import lombok.Getter;
 import lombok.Setter;
 
@@ -45,6 +47,7 @@ public class PrescriptionItem {
     @Column(name = "quantity", nullable = false)
     private Integer quantity;
 
+    @Generated(event = EventType.INSERT)
     @Column(name = "created_at", nullable = false, insertable = false, updatable = false)
     private LocalDateTime createdAt;
 }

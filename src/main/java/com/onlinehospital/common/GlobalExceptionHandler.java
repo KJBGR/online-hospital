@@ -4,7 +4,12 @@ import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.validation.FieldError;
+import org.springframework.web.HttpRequestMethodNotSupportedException;
+import org.springframework.web.bind.MissingServletRequestParameterException;
+import org.springframework.web.bind.ServletRequestBindingException;
+import org.springframework.web.servlet.resource.NoResourceFoundException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
@@ -56,6 +61,77 @@ public class GlobalExceptionHandler {
      *
      * 回显调用方自己传的那个值：它是请求里的东西，不是我们的内部信息。
      */
+    /**
+     * 路径压根没有对应的处理器。Spring Boot 3.2 把它包成
+     * {@link NoResourceFoundException}（"No static resource api/nope/nothing"），
+     * 在加上这一条之前它会掉进下面的兜底，**答成 500**。
+     *
+     * 为什么必须分开：路径写错是调用方最容易犯的错，而前端调错 URL 时
+     * 看到的是一个「服务器内部错误」，日志和监控里也长得跟真故障一模一样 ——
+     * 与上面 {@code MethodArgumentTypeMismatchException} 那条注释是同一个理由。
+     *
+     * 回显路径：它是请求里的东西，不是内部信息。
+     */
+    @ExceptionHandler(NoResourceFoundException.class)
+    public ResponseEntity<Result<Void>> handleNoHandler(NoResourceFoundException ex,
+                                                       HttpServletRequest request) {
+        log.warn("路径不存在 {} {}", request.getMethod(), request.getRequestURI());
+        return ResponseEntity.status(ErrorCode.NOT_FOUND.httpStatus())
+                .body(Result.fail(ErrorCode.NOT_FOUND, "接口不存在：" + request.getRequestURI()));
+    }
+
+    /**
+     * 路径存在但方法不对（对 {@code /api/drugs} 发 DELETE）。
+     *
+     * 同上：这也不是服务器故障。405 而不是 404 —— 路径确实在，说成 404
+     * 会把「方法写错」误导成「地址写错」，排查方向正好相反。
+     */
+    @ExceptionHandler(HttpRequestMethodNotSupportedException.class)
+    public ResponseEntity<Result<Void>> handleMethodNotSupported(HttpRequestMethodNotSupportedException ex,
+                                                                HttpServletRequest request) {
+        log.warn("请求方法不支持 {} {} -> 支持 {}",
+                request.getMethod(), request.getRequestURI(), ex.getSupportedHttpMethods());
+        return ResponseEntity.status(ErrorCode.METHOD_NOT_ALLOWED.httpStatus())
+                .body(Result.fail(ErrorCode.METHOD_NOT_ALLOWED,
+                        "该接口不支持 %s，支持 %s".formatted(request.getMethod(), ex.getSupportedHttpMethods())));
+    }
+
+    /**
+     * 请求体不是合法 JSON（缺引号、被截断、编码不对）。
+     *
+     * 这是**调用方**的输入问题，答 500 会让一次「body 打错了」在监控里等同于服务崩了。
+     * 不回显 Jackson 的原始消息：它带着类名与偏移量，是内部结构；要说的只是「body 不是 JSON」。
+     */
+    @ExceptionHandler(HttpMessageNotReadableException.class)
+    public ResponseEntity<Result<Void>> handleUnreadableBody(HttpMessageNotReadableException ex,
+                                                            HttpServletRequest request) {
+        log.warn("请求体解析失败 {} {}", request.getMethod(), request.getRequestURI());
+        return ResponseEntity.status(ErrorCode.BAD_REQUEST.httpStatus())
+                .body(Result.fail(ErrorCode.BAD_REQUEST, "请求体不是合法的 JSON"));
+    }
+
+    /**
+     * 请求参数绑定失败的一整族：缺必填 {@code @RequestParam} / {@code @RequestHeader}。
+     *
+     * 按**族**接而不是逐个类接，是因为上面三条已经证明了这个洞会一个一个地冒出来
+     * （未知路径、方法不支持、坏 JSON 各一个，全是同一个成因：Spring 自己的 MVC 异常
+     * 掉进最后的兜底被答成 500）。{@code ServletRequestBindingException} 是这一族的父类，
+     * 接住它，将来再多一种绑定失败不会再变成一次「服务器内部错误」。
+     *
+     * 缺参数时单独给出参数名 —— 「请求参数错误」这种话对着 {@code /api/schedules}
+     * 的调用方没有任何指向性，而参数名是请求里的东西，不是内部信息。
+     */
+    @ExceptionHandler(ServletRequestBindingException.class)
+    public ResponseEntity<Result<Void>> handleBindingFailure(ServletRequestBindingException ex,
+                                                            HttpServletRequest request) {
+        String detail = ex instanceof MissingServletRequestParameterException missing
+                ? "缺少必填参数 " + missing.getParameterName()
+                : "请求参数不完整";
+        log.warn("参数绑定失败 {} {} -> {}", request.getMethod(), request.getRequestURI(), detail);
+        return ResponseEntity.status(ErrorCode.BAD_REQUEST.httpStatus())
+                .body(Result.fail(ErrorCode.BAD_REQUEST, detail));
+    }
+
     @ExceptionHandler(MethodArgumentTypeMismatchException.class)
     public ResponseEntity<Result<Void>> handleTypeMismatch(MethodArgumentTypeMismatchException ex,
                                                           HttpServletRequest request) {

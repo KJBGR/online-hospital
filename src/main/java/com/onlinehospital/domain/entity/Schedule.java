@@ -2,7 +2,9 @@ package com.onlinehospital.domain.entity;
 
 import com.onlinehospital.domain.enums.ScheduleStatus;
 import jakarta.persistence.*;
+import org.hibernate.annotations.Generated;
 import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.generator.EventType;
 import org.hibernate.type.SqlTypes;
 import lombok.Getter;
 import lombok.Setter;
@@ -51,9 +53,11 @@ public class Schedule {
     @Column(name = "status", nullable = false, length = 16)
     private ScheduleStatus status = ScheduleStatus.OPEN;
 
+    @Generated(event = EventType.INSERT)
     @Column(name = "created_at", nullable = false, insertable = false, updatable = false)
     private LocalDateTime createdAt;
 
+    @Generated(event = {EventType.INSERT, EventType.UPDATE})
     @Column(name = "updated_at", nullable = false, insertable = false, updatable = false)
     private LocalDateTime updatedAt;
 }

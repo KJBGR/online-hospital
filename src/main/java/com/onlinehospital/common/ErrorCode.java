@@ -17,6 +17,7 @@ public enum ErrorCode {
     UNAUTHORIZED(401, HttpStatus.UNAUTHORIZED, "请先登录"),
     FORBIDDEN(403, HttpStatus.FORBIDDEN, "权限不足"),
     NOT_FOUND(404, HttpStatus.NOT_FOUND, "资源不存在"),
+    METHOD_NOT_ALLOWED(405, HttpStatus.METHOD_NOT_ALLOWED, "请求方法不支持"),
     CONFLICT(409, HttpStatus.CONFLICT, "资源冲突"),
     RATE_LIMITED(429, HttpStatus.TOO_MANY_REQUESTS, "请求过于频繁，请稍后再试"),
     INTERNAL(500, HttpStatus.INTERNAL_SERVER_ERROR, "服务器内部错误"),

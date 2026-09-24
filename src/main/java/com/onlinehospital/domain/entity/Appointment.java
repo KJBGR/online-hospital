@@ -2,7 +2,9 @@ package com.onlinehospital.domain.entity;
 
 import com.onlinehospital.domain.enums.AppointmentStatus;
 import jakarta.persistence.*;
+import org.hibernate.annotations.Generated;
 import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.generator.EventType;
 import org.hibernate.type.SqlTypes;
 import lombok.Getter;
 import lombok.Setter;
@@ -43,9 +45,19 @@ public class Appointment {
     @Column(name = "expires_at")
     private LocalDateTime expiresAt;
 
+    /**
+     * {@code @Generated} 是承重的，不是装饰：这两列由数据库的
+     * {@code DEFAULT CURRENT_TIMESTAMP(3)} 填，{@code insertable=false} 让 Hibernate
+     * 不在 INSERT 里写它们 —— 但**不回读**，于是刚插入的实体里这两个字段仍是 null。
+     * 表现是「创建类接口的响应里 createdAt 恒为 null，而紧接着 GET 同一个资源又有值」
+     * （2026-09-24 走真服务 HTTP 才发现）。加上 {@code @Generated} 后 Hibernate
+     * 插入/更新后会把库里的值取回来，DB 仍是唯一的时间来源。
+     */
+    @Generated(event = EventType.INSERT)
     @Column(name = "created_at", nullable = false, insertable = false, updatable = false)
     private LocalDateTime createdAt;
 
+    @Generated(event = {EventType.INSERT, EventType.UPDATE})
     @Column(name = "updated_at", nullable = false, insertable = false, updatable = false)
     private LocalDateTime updatedAt;
 }

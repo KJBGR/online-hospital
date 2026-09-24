@@ -2,7 +2,9 @@ package com.onlinehospital.domain.entity;
 
 import com.onlinehospital.domain.enums.DoctorTitle;
 import jakarta.persistence.*;
+import org.hibernate.annotations.Generated;
 import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.generator.EventType;
 import org.hibernate.type.SqlTypes;
 import lombok.Getter;
 import lombok.Setter;
@@ -40,6 +42,7 @@ public class DoctorProfile {
     @Column(name = "prescription_quota", nullable = false)
     private Integer prescriptionQuota = 5;
 
+    @Generated(event = EventType.INSERT)
     @Column(name = "created_at", nullable = false, insertable = false, updatable = false)
     private LocalDateTime createdAt;
 }

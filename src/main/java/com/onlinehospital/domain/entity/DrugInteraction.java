@@ -2,7 +2,9 @@ package com.onlinehospital.domain.entity;
 
 import com.onlinehospital.domain.enums.InteractionSeverity;
 import jakarta.persistence.*;
+import org.hibernate.annotations.Generated;
 import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.generator.EventType;
 import org.hibernate.type.SqlTypes;
 import lombok.Getter;
 import lombok.Setter;
@@ -45,6 +47,7 @@ public class DrugInteraction {
     @Column(name = "requires_action", nullable = false)
     private Boolean requiresAction = Boolean.FALSE;
 
+    @Generated(event = EventType.INSERT)
     @Column(name = "created_at", nullable = false, insertable = false, updatable = false)
     private LocalDateTime createdAt;
 }

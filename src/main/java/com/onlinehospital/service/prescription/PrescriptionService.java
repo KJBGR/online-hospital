@@ -60,6 +60,10 @@ public class PrescriptionService {
     private static final Logger log = LoggerFactory.getLogger(PrescriptionService.class);
     private static final DateTimeFormatter NO_DATE = DateTimeFormatter.ofPattern("yyyyMMdd");
 
+    /** {@code prescription_no} 列是 VARCHAR(32)：占位号与正式号都必须留在这个宽度内。 */
+    static final int PRESCRIPTION_NO_MAX_LENGTH = 32;
+    private static final String PENDING_NO_PREFIX = "PENDING-";
+
     private final PrescriptionRepository prescriptionRepository;
     private final PrescriptionItemRepository itemRepository;
     private final DrugRepository drugRepository;
@@ -123,9 +127,15 @@ public class PrescriptionService {
         prescription.setDoctorId(actor.userId());
         prescription.setPatientId(consultation.getPatientId());
         prescription.setStatus(PrescriptionStatus.PENDING_REVIEW);
-        // 处方编号要含主键，而主键只有插进去才知道。先放一个 UUID 占位 ——
+        // 处方编号要含主键，而主键只有插进去才知道。先放一个唯一占位 ——
         // 不能放空串或固定值：uk_prescription_no 是唯一索引，两条并发的占位会互相撞。
-        prescription.setPrescriptionNo("PENDING-" + UUID.randomUUID());
+        //
+        // 长度必须 <= prescription_no 的 VARCHAR(32)。这里曾经是
+        // `"PENDING-" + UUID.randomUUID()` = 44 字符，于是**每一条开方都在这次
+        // saveAndFlush 上撞 Data too long for column 'prescription_no'**（500）——
+        // 开方这个功能从来没有成功过一次，而它零测试覆盖，所以一直没人发现。
+        // 2026-09-24 起真服务、走 HTTP 跑完整闭环时才暴露。
+        prescription.setPrescriptionNo(pendingNo());
 
         Prescription saved = prescriptionRepository.saveAndFlush(prescription);
         saved.setPrescriptionNo(formatNo(saved.getId()));
@@ -364,8 +374,22 @@ public class PrescriptionService {
         }).toList();
     }
 
+    /** 正式处方号：16 字符（RX + 8 位日期 + 6 位序号），远在 32 以内。 */
     private static String formatNo(Long prescriptionId) {
         return "RX" + LocalDate.now().format(NO_DATE) + String.format("%06d", prescriptionId);
+    }
+
+    /**
+     * 插入主键之前占坑用的处方号。
+     *
+     * 截断到列宽之内：{@code PENDING-}(8) + 16 个十六进制位 = 24 字符。
+     * 64 bit 的随机量对「同一瞬间并发插入的几张处方」足够唯一 ——
+     * 这个值只活到主键回来为止，随即被 {@link #formatNo} 覆盖。
+     */
+    static String pendingNo() {
+        int randomChars = PRESCRIPTION_NO_MAX_LENGTH - PENDING_NO_PREFIX.length();
+        return PENDING_NO_PREFIX + UUID.randomUUID().toString().replace("-", "")
+                .substring(0, randomChars);
     }
 
     private static String firstNonBlank(String a, String b) {
