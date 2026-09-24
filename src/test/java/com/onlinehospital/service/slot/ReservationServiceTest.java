@@ -5,6 +5,7 @@ import com.onlinehospital.common.ErrorCode;
 import com.onlinehospital.domain.entity.Appointment;
 import com.onlinehospital.domain.entity.Schedule;
 import com.onlinehospital.domain.enums.AppointmentStatus;
+import com.onlinehospital.repository.AppointmentConflictProbe;
 import com.onlinehospital.repository.AppointmentRepository;
 import com.onlinehospital.repository.ScheduleRepository;
 import org.junit.jupiter.api.AfterEach;
@@ -14,6 +15,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -47,6 +49,8 @@ class ReservationServiceTest {
     @Mock
     private AppointmentRepository appointmentRepository;
     @Mock
+    private AppointmentConflictProbe conflictProbe;
+    @Mock
     private SlotStockService slotStockService;
     @Mock
     private DelayQueueService delayQueueService;
@@ -59,7 +63,7 @@ class ReservationServiceTest {
 
     @BeforeEach
     void setUp() {
-        service = new ReservationService(scheduleRepository, appointmentRepository,
+        service = new ReservationService(scheduleRepository, appointmentRepository, conflictProbe,
                 slotStockService, delayQueueService, redis);
     }
 
@@ -216,6 +220,43 @@ class ReservationServiceTest {
                 .isEqualTo(ErrorCode.DUPLICATE_APPOINTMENT);
 
         verify(slotStockService, never()).tryReserve(anyLong(), anyInt());
+    }
+
+    @Test
+    @DisplayName("并发下撞了占号唯一键：答 409「请勿重复预约」，不是 500")
+    void uniqueKeyConflictIsTranslatedToDuplicateAppointment() {
+        givenSchedule(10);
+        givenNoDuplicate();
+        givenReserve(SlotStockService.Outcome.DECREMENTED, 9);
+        givenDatabaseDeductionSucceeds();
+        givenSeqFromRedis();
+        when(appointmentRepository.saveAndFlush(any(Appointment.class)))
+                .thenThrow(new DataIntegrityViolationException("Duplicate entry for key 'uk_appt_active_patient'"));
+        when(conflictProbe.findActiveAppointmentId(eq(SCHEDULE_ID), eq(PATIENT_ID), anyList()))
+                .thenReturn(Optional.of(SAVED_ID));
+
+        assertThatThrownBy(() -> service.book(SCHEDULE_ID, PATIENT_ID, IDEM_KEY, Duration.ofMinutes(15)))
+                .isInstanceOf(BizException.class)
+                .extracting(e -> ((BizException) e).errorCode())
+                .isEqualTo(ErrorCode.DUPLICATE_APPOINTMENT);
+    }
+
+    @Test
+    @DisplayName("撞键但该患者并没有占号单：那是别的约束（如序号撞号），原样往上抛")
+    void conflictWithoutAnActiveAppointmentIsNotSwallowed() {
+        givenSchedule(10);
+        givenNoDuplicate();
+        givenReserve(SlotStockService.Outcome.DECREMENTED, 9);
+        givenDatabaseDeductionSucceeds();
+        givenSeqFromRedis();
+        when(appointmentRepository.saveAndFlush(any(Appointment.class)))
+                .thenThrow(new DataIntegrityViolationException("Duplicate entry for key 'uk_appt_schedule_seq'"));
+        when(conflictProbe.findActiveAppointmentId(anyLong(), anyLong(), anyList()))
+                .thenReturn(Optional.empty());
+
+        assertThatThrownBy(() -> service.book(SCHEDULE_ID, PATIENT_ID, IDEM_KEY, Duration.ofMinutes(15)))
+                .as("真故障不能被翻译成「你别重复点」——那会把序号器降级的漏网悄悄盖掉")
+                .isInstanceOf(DataIntegrityViolationException.class);
     }
 
     @Test

@@ -12,6 +12,7 @@ import org.springframework.test.context.DynamicPropertySource;
 
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
 
@@ -36,6 +37,16 @@ class V3SeedIntegrationTest {
     private static final String MYSQL_HOST = env("MYSQL_HOST", "localhost");
     private static final String MYSQL_PORT = env("MYSQL_PORT", "13306");
     private static final String MYSQL_DB = env("MYSQL_DATABASE", "online_hospital");
+
+    /**
+     * 种子那 3 位医生的执业证号 —— 它们是「这批号源是 V3 灌的」唯一可靠的抓手。
+     * <p>
+     * 不用 {@code doctor_id IN (9,10,11)}：那串数字是 sys_user.id，正是本类要验的那条语义本身
+     * （见 {@link #schedulesHangOffTheUserSpaceNotTheProfileSpace}）。用它当抓手，
+     * id 空间一旦错位，断言会因为「查不到」而变红 —— 红的原因看着像「种子没跑」，
+     * 而真正的原因在 SQL 的 JOIN 里。走 license_no 则与那条 JOIN 无关，两个断言各管一件事。
+     */
+    private static final String SEED_DOCTOR_LICENSES = "('1100000001','1100000002','1100000003')";
 
     /** 演示口令。与 V3 文件头写明的完全一致 —— 这里硬编码是刻意的，它就该是公开的。 */
     private static final Map<String, String> EXPECTED_PASSWORDS = Map.of(
@@ -120,30 +131,90 @@ class V3SeedIntegrationTest {
     void schedulesHangOffTheUserSpaceNotTheProfileSpace() {
         // doctor_profile.id 与 sys_user.id 都从 1 起自增，混用在小数据集里会静默「看起来正常」。
         // 这条 SQL 只在 doctor_id 真的是 sys_user.id 时才能 join 出行。
+        // 必须限定在 V3 自己那个放号窗口里。不限定的话，这条数的是**整张 schedule 表**，
+        // 于是任何「发布排班」的测试（以及手工 smoke 留下的号池）都会把它顶红 ——
+        // 2026-09-24 加 HTTP 链路测试时就是这么红的。它要断言的是种子那 42 行，
+        // 不是「这个库里一共有多少号源」。
+        LocalDate seededOn = seededOn();
         Long slots = jdbcTemplate.queryForObject("""
                 SELECT COUNT(*) FROM schedule s
                   JOIN doctor_profile p ON p.user_id = s.doctor_id
-                 WHERE p.license_no IN ('1100000001','1100000002','1100000003')
-                """, Long.class);
+                 WHERE p.license_no IN """ + SEED_DOCTOR_LICENSES + """
+                   AND s.work_date BETWEEN ? AND ?
+                """, Long.class, seededOn.plusDays(1), seededOn.plusDays(7));
         // 3 位医生 × 7 天 × 上下午 = 42
         assertThat(slots).as("V3 的号源 INSERT ... SELECT 插了 0 行，或 doctor_id 用错了 id 空间").isEqualTo(42L);
     }
 
     @Test
-    @DisplayName("号源都在未来，且每个池都是满的")
-    void everySeededSlotIsInTheFutureAndFull() {
-        Long inThePast = jdbcTemplate.queryForObject(
-                "SELECT COUNT(*) FROM schedule WHERE work_date < CURDATE()", Long.class);
-        assertThat(inThePast).as("种子里出现了过去的号源").isZero();
+    @DisplayName("号源从种子灌下的次日起算，容量与余量都在种子写下的那个范围内")
+    void everySeededSlotStartsTomorrowAndHoldsAValidStock() {
+        // 基准必须是「V3 是哪天跑的」，不能是 CURDATE()。
+        //
+        // 种子里是 DATE_ADD(CURDATE(), INTERVAL n.i DAY)（V3 文件头自己写着它「不是日期确定的」），
+        // 所以这批号源的起点是**迁移执行那天**的次日，不是「今天」的次日。拿 CURDATE() 当基准，
+        // 这份库第二天就会自己变红：2026-09-23 灌进去的种子，到 09-24 就从「明天起放号」
+        // 变成了「今天也有 6 个池」—— 代码一个字没改，只是库里那份数据老了一天。
+        // CI 每次都是空库所以看不见这条，长期存在的开发库必然会撞上（本仓库 2026-09-24 撞了）。
+        LocalDate seededOn = seededOn();
+        LocalDate windowFrom = seededOn.plusDays(1);
+        LocalDate windowTo = seededOn.plusDays(7);
 
-        // 放号从明天起算，不含今天
-        Long today = jdbcTemplate.queryForObject(
-                "SELECT COUNT(*) FROM schedule WHERE work_date = CURDATE()", Long.class);
-        assertThat(today).as("今天的号不该由种子放出来").isZero();
+        // 下面三条都只数**种子那批**：3 位种子医生 ∩ 种子那 7 天。
+        // 不这么框的话，数的是整张 schedule 表 —— 任何发布排班的测试（本仓库的 HTTP 链路测试
+        // 会发 2030+ 的号池，手工 smoke 也留过）都会把它顶红，而它想说的其实只是「V3 灌下的那批」。
+        // 2026-09-24 加 HTTP 契约测试时，这两条全局断言就是这么红的。
+        LocalDate earliest = jdbcTemplate.queryForObject("""
+                SELECT MIN(s.work_date) FROM schedule s
+                  JOIN doctor_profile p ON p.user_id = s.doctor_id
+                 WHERE p.license_no IN """ + SEED_DOCTOR_LICENSES, LocalDate.class);
+        assertThat(earliest).as("种子应当从 %s 的次日开始放号", seededOn).isEqualTo(windowFrom);
 
-        Long partiallyConsumed = jdbcTemplate.queryForObject(
-                "SELECT COUNT(*) FROM schedule WHERE remaining_slots <> total_slots", Long.class);
-        assertThat(partiallyConsumed).as("V3 刚跑完就有人动过号源，或种子重放把库存写歪了").isZero();
+        // 一条断言盖住原来两条：灌种子那天和更早都不许有号。
+        // 「种子不放今天的号」原本是这个意思，只是「今天」得由种子的执行日期算，
+        // 而不是由读这行字的人当时所在的今天算。
+        Long tooEarly = jdbcTemplate.queryForObject("""
+                SELECT COUNT(*) FROM schedule s
+                  JOIN doctor_profile p ON p.user_id = s.doctor_id
+                 WHERE p.license_no IN """ + SEED_DOCTOR_LICENSES + " AND s.work_date <= ?",
+                Long.class, seededOn);
+        assertThat(tooEarly).as("种子放出了 %s 当天或更早的号源", seededOn).isZero();
+
+        // 这条原来写的是「种子的每个池都是满的」（remaining_slots = total_slots）。
+        // 那个说法只有「V3 刚跑完、且这个库从没被用过」才成立 —— 它不是种子的性质，
+        // 而是「这份数据还没被用过」的证据。本仓库的 dev 库里就有 1 个种子号被真实付过款
+        // （appointment 540 占着 schedule 43），于是这条断言在这台机器上恒红，
+        // 而代码一个字都没错。要盯的是种子**写进去的那份库存本身对不对**：
+        //   1. 容量就是种子里那个 20（V3 的 ON DUPLICATE KEY UPDATE total_slots = VALUES(...)
+        //      会在重放时把 total 拉回 20 —— 若有人把池开大到 50 再重放，立刻是 50 > 20）；
+        //   2. 余量落在 [0, total] 里，即没有超卖、也没有被写成负数。
+        Long wrongCapacity = jdbcTemplate.queryForObject("""
+                SELECT COUNT(*) FROM schedule s
+                  JOIN doctor_profile p ON p.user_id = s.doctor_id
+                 WHERE p.license_no IN """ + SEED_DOCTOR_LICENSES + """
+                   AND s.work_date BETWEEN ? AND ? AND s.total_slots <> 20
+                """, Long.class, windowFrom, windowTo);
+        assertThat(wrongCapacity).as("种子灌下的号源容量不是 20 —— 迁移被改过，或重放把 total 写歪了").isZero();
+
+        Long outOfRange = jdbcTemplate.queryForObject("""
+                SELECT COUNT(*) FROM schedule s
+                  JOIN doctor_profile p ON p.user_id = s.doctor_id
+                 WHERE p.license_no IN """ + SEED_DOCTOR_LICENSES + """
+                   AND s.work_date BETWEEN ? AND ?
+                   AND (s.remaining_slots > s.total_slots OR s.remaining_slots < 0)
+                """, Long.class, windowFrom, windowTo);
+        assertThat(outOfRange).as("种子号源超卖或余量为负 —— 扣减/归还把库存写坏了").isZero();
+    }
+
+    /**
+     * V3 是哪天跑的。种子的号源日期全部相对这个值算 —— 用它当基准，
+     * 这份库放多久都不会自己变红（理由见 {@link #everySeededSlotStartsTomorrowAndHoldsAValidStock}）。
+     */
+    private LocalDate seededOn() {
+        LocalDate seededOn = jdbcTemplate.queryForObject(
+                "SELECT DATE(installed_on) FROM flyway_schema_history WHERE version = '3'", LocalDate.class);
+        assertThat(seededOn).as("V3 没跑过，下面几条就无从谈起").isNotNull();
+        return seededOn;
     }
 
     @SuppressWarnings("unused")

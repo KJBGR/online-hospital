@@ -6,6 +6,7 @@ import com.onlinehospital.config.RedisKeys;
 import com.onlinehospital.domain.entity.Appointment;
 import com.onlinehospital.domain.entity.Schedule;
 import com.onlinehospital.domain.enums.AppointmentStatus;
+import com.onlinehospital.repository.AppointmentConflictProbe;
 import com.onlinehospital.repository.AppointmentRepository;
 import com.onlinehospital.repository.ScheduleRepository;
 import org.slf4j.Logger;
@@ -21,6 +22,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Optional;
 
@@ -49,17 +51,20 @@ public class ReservationService {
 
     private final ScheduleRepository scheduleRepository;
     private final AppointmentRepository appointmentRepository;
+    private final AppointmentConflictProbe conflictProbe;
     private final SlotStockService slotStockService;
     private final DelayQueueService delayQueueService;
     private final StringRedisTemplate redis;
 
     public ReservationService(ScheduleRepository scheduleRepository,
                               AppointmentRepository appointmentRepository,
+                              AppointmentConflictProbe conflictProbe,
                               SlotStockService slotStockService,
                               DelayQueueService delayQueueService,
                               StringRedisTemplate redis) {
         this.scheduleRepository = scheduleRepository;
         this.appointmentRepository = appointmentRepository;
+        this.conflictProbe = conflictProbe;
         this.slotStockService = slotStockService;
         this.delayQueueService = delayQueueService;
         this.redis = redis;
@@ -96,7 +101,10 @@ public class ReservationService {
             deductViaDatabase(schedule);
         }
 
-        LocalDateTime now = LocalDateTime.now();
+        // 截到毫秒：expires_at 的列是 DATETIME(3)，而 LocalDateTime.now() 带纳秒。
+        // 不截的话「创建响应里返回的到期时间」与「库里真正存下来的那个」不是同一个值
+        // （MySQL 会把 .0948936 四舍五入成 .095），而客户端就是照着响应里的这个值倒计时的。
+        LocalDateTime now = LocalDateTime.now().truncatedTo(ChronoUnit.MILLIS);
         Appointment appointment = new Appointment();
         appointment.setScheduleId(scheduleId);
         appointment.setPatientId(patientId);
@@ -197,8 +205,11 @@ public class ReservationService {
      * 分配排班内序号。
      *
      * 首选 Redis INCR（原子、无冲突）。Redis 不可用时退回 max+1 ——
-     * 这条退路在并发下会撞号，所以它不是「等价替代」，而是「有唯一索引兜底的降级」：
-     * 撞了就重试，重试到上限才失败。别把这段读成可靠的分号器。
+     * 这条退路在并发下会撞号，所以它不是「等价替代」，而是「有唯一索引兜底的降级」。
+     * <b>兜底方式是「这次请求失败」，不是「偷偷重试」</b>：撞了 {@code uk_appt_schedule_seq}
+     * 会一路抛成 500（{@link #saveWithDuplicateGuard} 里那个探针查不到占号单，于是原样往上抛）。
+     * 这里没有重试循环 —— 早先的注释写着「重试到上限才失败」，代码里从来没有过，已按代码改正。
+     * 别把这段读成可靠的分号器。
      */
     private int allocateSeqNo(Long scheduleId) {
         try {
@@ -214,17 +225,40 @@ public class ReservationService {
     }
 
     /**
-     * 保存，并把「唯一索引冲突」翻译成幂等命中。
+     * 保存，并把「撞了占号唯一键」翻译成业务语义。
      *
-     * 并发下两个请求会同时通过第一层去重，最终只能有一个写进去；
-     * 另一个撞唯一索引 —— 这不是错误，是对手的请求赢了，返回赢家那一单即可。
+     * 并发下两个请求会同时通过前面两层判断（都是先查后插，串行下成立、并发下两个都查到「没有」），
+     * 最终只能有一个写进去，另一个撞唯一键。那不是错误，是对手的请求赢了 ——
+     * 但对使用者而言，「你别重复点」必须答成 409，答成 500 前端只会显示「稍后重试」。
+     *
+     * 两个索引会走到这里：
+     *   {@code uk_appt_active_patient} 同一患者并发抢号 —— 本来就要拦的，探针查得到赢家
+     *   {@code uk_appt_idempotency}    同一个 key 的同时重复提交 —— 同一个 key 必然是同一个患者，
+     *                                  探针查到的就是赢家，于是也答 409
+     * 后一种**拿不到**「返回赢家那一单（200）」：那要重新读实体，而此刻 Session 已经不能再用了
+     * （见 {@link com.onlinehospital.repository.AppointmentConflictProbe} 的第一条）。
+     * 语义上没有损失（「您已预约该号源」对重复提交本来就是实话），而且客户端重试会走
+     * {@link #book} 开头那次早检查拿到 200 —— 只有「两份同时在路上」这一种形状会看到 409。
+     * **这是取舍，不是漏判，别照着「应该返回赢家」去改。**
+     *
+     * {@code uk_appt_schedule_seq} 也落到最后那个 {@code throw ex}：序号器降级到 max+1 时
+     * 撞号是**真故障**（有 Redis INCR 还撞，说明降级路径在并发下漏了），
+     * 保持 500 让它响，别用 409 盖掉。
      */
     private Appointment saveWithDuplicateGuard(Appointment appointment, String idempotencyKey) {
         try {
             return appointmentRepository.saveAndFlush(appointment);
         } catch (DataIntegrityViolationException ex) {
-            return appointmentRepository.findByIdempotencyKey(idempotencyKey)
-                    .orElseThrow(() -> ex);
+            Optional<Long> winnerId = conflictProbe.findActiveAppointmentId(
+                    appointment.getScheduleId(), appointment.getPatientId(), ACTIVE_APPOINTMENT_STATUSES);
+            if (winnerId.isPresent()) {
+                log.warn("并发挂号撞唯一键，该患者在此排班已有占号单 scheduleId={} patientId={} 既有单id={} key={}",
+                        appointment.getScheduleId(), appointment.getPatientId(), winnerId.get(), idempotencyKey);
+                throw new BizException(ErrorCode.DUPLICATE_APPOINTMENT, "您已预约该号源，请勿重复挂号");
+            }
+            log.error("挂号落库撞唯一键，但探针查不到该患者的占号单 —— 不是占号冲突，往下抛 scheduleId={} key={}",
+                    appointment.getScheduleId(), idempotencyKey, ex);
+            throw ex;
         }
     }
 }

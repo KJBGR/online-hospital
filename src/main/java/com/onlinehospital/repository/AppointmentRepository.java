@@ -57,7 +57,13 @@ public interface AppointmentRepository extends JpaRepository<Appointment, Long> 
 
     List<Appointment> findByIdInOrderByIdAsc(Collection<Long> ids);
 
-    /** 同一患者对同一排班是否已有未结束的单 —— 挡住「一个人抢多个号」 */
+    /**
+     * 同一患者对同一排班是否已有未结束的单 —— 挡住「一个人抢多个号」。
+     *
+     * 这是**先查后插**，并发下两个请求会同时查到「没有」。真正的兜底是数据库那条
+     * {@code uk_appt_active_patient} 唯一键；撞键之后要问「是不是这个患者已经占着号了」，
+     * 得走 {@link AppointmentConflictProbe}（那时 Session 已经不能用了，这里任何派生查询都会炸）。
+     */
     boolean existsByScheduleIdAndPatientIdAndStatusIn(Long scheduleId,
                                                       Long patientId,
                                                       Collection<AppointmentStatus> statuses);
