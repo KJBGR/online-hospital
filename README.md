@@ -129,6 +129,8 @@ mvn -o test          # Tests run: 461, Failures: 0, Errors: 0, Skipped: 5
 
 - **单元测试**默认全跑，不需要任何基础设施。
 - **集成测试**跑真 MySQL / Redis / Kafka，用 `@EnabledIf("mysqlReachable")` 之类的闸门守卫 —— 基础设施不在时跳过而不是假装通过。跨模块的放 `src/test/java/com/onlinehospital/integration/`；只依赖一种基础设施、且跟被测类贴得很近的（[`SlotStockRedisTest`](src/test/java/com/onlinehospital/service/slot/SlotStockRedisTest.java)、[`TokenBucketRateLimiterRedisTest`](src/test/java/com/onlinehospital/service/ratelimit/TokenBucketRateLimiterRedisTest.java)）就放在被测包旁边。
+- **跑全量套件时不要有应用实例活着**。Kafka 消费组与 Redis 都是跨进程共享的：留在 `18080` / `28080` 上的那个实例会跟 `KafkaPipelineIntegrationTest` 抢 `oh-review-worker` / `oh-notify-worker` 的分区，表现为那两条用例 30 秒超时红（2026-09-24 实测：停掉应用后 6/6 绿）。这类红**不是代码缺陷**，先 `netstat` 看有没有实例在跑，别去改代码。
+- **Redis 里的 `oh:slot:*` 是跨库共享的**，而 `schedule.id` 是各个库自己的自增 —— 两个 id 空间独立地发同一批小整数。某行排班删掉后键还活着（`STOCK_TTL` = 2 天），换一个库拿同一个 id 就会撞上。2026-09-24 实测：dev 库活着的排班是 2..129，Redis 里躺着的正是这段里缺掉的 45 个 id。
 - **两个真模型探针默认不跑**（`mvn test` 里显示为 skipped），它们会真的花 token：
 
 ```bash
