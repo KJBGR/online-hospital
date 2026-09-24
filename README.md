@@ -118,10 +118,14 @@ mvn spring-boot:run
 ## 测试
 
 ```bash
-mvn -o test          # 457 通过 / 2 skipped
+mvn -o test          # Tests run: 461, Failures: 0, Errors: 0, Skipped: 5
+                     # → 456 通过 / 5 skipped（2026-09-24，Docker 基础设施全在线）
 ```
 
-> 基础设施在线与否会改变**通过数**：集成测试的闸门守卫在 Docker 没起时把它们跳过，如上两条并发集成测试（共 10 例）。报数前先确认 `Skipped` 只有那 2 个真模型探针。
+> Surefire 的 `Tests run` **含 skipped**，所以通过数是 461 − 5 = 456。
+> 那 5 个 skip 是：2 个真模型探针（`LLM_PROBE=1` 才跑）+ 3 个容量压测（`BENCH=1` 才跑）。
+> 基础设施在线与否会改变**通过数**：集成测试的闸门守卫在 Docker 没起时把它们跳过，
+> 报数前先确认 `Skipped` 只有上面那 5 个。
 
 - **单元测试**默认全跑，不需要任何基础设施。
 - **集成测试**跑真 MySQL / Redis / Kafka，用 `@EnabledIf("mysqlReachable")` 之类的闸门守卫 —— 基础设施不在时跳过而不是假装通过。跨模块的放 `src/test/java/com/onlinehospital/integration/`；只依赖一种基础设施、且跟被测类贴得很近的（[`SlotStockRedisTest`](src/test/java/com/onlinehospital/service/slot/SlotStockRedisTest.java)、[`TokenBucketRateLimiterRedisTest`](src/test/java/com/onlinehospital/service/ratelimit/TokenBucketRateLimiterRedisTest.java)）就放在被测包旁边。
@@ -132,6 +136,14 @@ set -a; . ./.env; set +a
 LLM_PROBE=1 mvn -o test -Dtest=SemanticLatencyProbeTest   # 文本：校准 app.llm.timeout-ms
 LLM_PROBE=1 mvn -o test -Dtest=OcrModelProbeTest          # 视觉：证明模型真的看见了那张图
 ```
+
+- **容量压测默认不跑**（3 例 skipped），它按定义要打满 CPU 和 Redis，不该混在日常回归里：
+
+```bash
+BENCH=1 mvn -o test -Dtest=SlotStockContentionBenchmarkTest
+```
+
+它的结论与「为什么主机侧吞吐不能作为结论」写在 [`docs/实测数据记录.md`](docs/实测数据记录.md)。
 
 OCR 探针画的是一张**本地生成、内容已知**的处方图（`PrescriptionImage`），断言模型读出了图上那串编号 —— 这是唯一能证明「它真的看到了这张图」的办法，也是唯一能发现「`app.ocr.model` 填成了纯文本模型」的办法（那种情况下模型会照着提示词编一张处方出来，字段齐全、格式合法，**不会报错**）。
 
