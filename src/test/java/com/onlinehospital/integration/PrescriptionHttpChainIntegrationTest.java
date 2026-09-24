@@ -54,8 +54,23 @@ class PrescriptionHttpChainIntegrationTest extends DevInfraHttpSupport {
     private static final String ADMIN = "admin";
     private static final String ADMIN_PASSWORD = "Admin@123";
 
-    private static final long DOCTOR1_ID = 9L;
-    private static final long DEPARTMENT_ID = 5L;
+    /**
+     * doctor1 的真实 user id 与它所属科室的 id —— <b>从登录响应里取，不写死</b>。
+     *
+     * <p>这里原先写着 {@code DOCTOR1_ID = 9L} / {@code DEPARTMENT_ID = 5L}，在写它的那台机器上
+     * 一直是对的，换一个库就错。根因是 V3 迁移的账号 {@code INSERT} <b>不含 id</b>（自增）：
+     * 这些 id 取决于库的历史，不取决于迁移内容。本机漂移库是 9/5，
+     * 而纯按迁移建出来的库是 <b>2/1</b>（doctor1 是第二个账号，CARDIO 是第一个科室）。
+     *
+     * <p>2026-09-24 CI 第一次跑就把它红出来了，而且是 5 例一起红：排班挂在幽灵医生 9 上，
+     * 问诊继承那个 doctorId，而登录进来的是真 doctor1（id=2），{@code /join} 判「这不是您的问诊」403。
+     * 更阴的是 {@code POST /api/schedules} 对着不存在的 doctorId/departmentId <b>返回了 200</b>，
+     * 所以失败点离成因隔了好几步。
+     *
+     * <p>从 {@code data.profile} 取则与库的历史无关 —— 值本身就是接口给的。
+     */
+    private long doctor1Id;
+    private long departmentId;
 
     /** 种子药品：见 V2 迁移。1=阿司匹林 2=华法林 3=布洛芬 */
     private static final long ASPIRIN = 1L;
@@ -84,7 +99,17 @@ class PrescriptionHttpChainIntegrationTest extends DevInfraHttpSupport {
      */
     @BeforeEach
     void publishSlotAndSignIn() throws Exception {
-        doctorToken = login(DOCTOR, DOCTOR_PASSWORD);
+        JsonNode doctorData = loginData(DOCTOR, DOCTOR_PASSWORD);
+        doctorToken = doctorData.path("token").asText();
+        doctor1Id = doctorData.path("profile").path("userId").asLong();
+        departmentId = doctorData.path("profile").path("departmentId").asLong();
+
+        // 取不到就当场停下：0 会让 publishSlot 发一个 doctorId=0 的排班，
+        // 而那个请求同样返回 200，失败点被推到好几步之后（见字段注释里那次 403）。
+        assertThat(doctor1Id).as("doctor1 的 profile 里没有 userId：登录响应变了？").isPositive();
+        assertThat(departmentId).as("doctor1 的 profile 里没有 departmentId：医生档案缺科室，分诊会处处落空")
+                .isPositive();
+
         pharmacistToken = login(PHARMACIST, PHARMACIST_PASSWORD);
         scheduleId = publishSlot();
     }
@@ -137,7 +162,7 @@ class PrescriptionHttpChainIntegrationTest extends DevInfraHttpSupport {
                 .as("问诊创建响应里的 createdAt 是空的（同一个 @Generated 缺陷族）")
                 .isFalse();
         assertThat(consultation.path("chiefComplaint").asText()).isEqualTo(COMPLAINT);
-        assertThat(consultation.path("doctorId").asLong()).isEqualTo(DOCTOR1_ID);
+        assertThat(consultation.path("doctorId").asLong()).isEqualTo(doctor1Id);
         long consultationId = consultation.path("id").asLong();
 
         // ---- 医生接诊：不开方前必须先 IN_PROGRESS，状态机会挡住 ----
@@ -169,7 +194,7 @@ class PrescriptionHttpChainIntegrationTest extends DevInfraHttpSupport {
         JsonNode readBack = json(consultationDetail).path("data");
         assertThat(readBack.path("id").asLong()).isEqualTo(consultationId);
         assertThat(readBack.path("chiefComplaint").asText()).isEqualTo(COMPLAINT);
-        assertThat(readBack.path("doctorId").asLong()).isEqualTo(DOCTOR1_ID);
+        assertThat(readBack.path("doctorId").asLong()).isEqualTo(doctor1Id);
         assertThat(readBack.path("status").asText()).isEqualTo("IN_PROGRESS");
         assertThat(readBack.path("createdAt").isNull())
                 .as("详情里的 createdAt 也是空的（与创建响应同一个 @Generated 缺陷族）")
@@ -476,7 +501,7 @@ class PrescriptionHttpChainIntegrationTest extends DevInfraHttpSupport {
 
         MvcResult result = mockMvc.perform(authed(jsonPost("/api/schedules", """
                 {"doctorId":%d,"departmentId":%d,"workDate":"%s","period":"AM","totalSlots":50}
-                """.formatted(DOCTOR1_ID, DEPARTMENT_ID, workDate)), adminToken)).andReturn();
+                """.formatted(doctor1Id, departmentId, workDate)), adminToken)).andReturn();
         assertThat(result.getResponse().getStatus()).as("发布排班失败：%s", body(result)).isEqualTo(200);
         return json(result).path("data").path("id").asLong();
     }

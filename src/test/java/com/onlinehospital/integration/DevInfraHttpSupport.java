@@ -116,10 +116,23 @@ abstract class DevInfraHttpSupport {
 
     /** 登录并返回 token。种子口令见 V3 迁移头部（admin=Admin@123 / doctor*=Doctor@123 等）。 */
     protected String login(String username, String password) throws Exception {
+        return loginData(username, password).path("token").asText();
+    }
+
+    /**
+     * 登录并返回整份 {@code data}（含 {@code token} 与 {@code profile}）。
+     *
+     * <p>要种子账号的 <b>id</b> 时用这个，别写死字面量 —— 见
+     * {@link com.onlinehospital.integration.PrescriptionHttpChainIntegrationTest} 顶部那段：
+     * V3 迁移的账号 {@code INSERT} 不含 id（自增），所以它们的 id 取决于这个库的历史，
+     * 而不取决于迁移内容。2026-09-24 CI 第一次跑就因此红了 5 例：
+     * 写测试那台机器的库漂到了 doctor1=9 / CARDIO=5，而纯按迁移建出来的库是 2 / 1。
+     */
+    protected JsonNode loginData(String username, String password) throws Exception {
         MvcResult result = mockMvc.perform(jsonPost("/api/auth/login", """
                 {"username":"%s","password":"%s"}
                 """.formatted(username, password))).andReturn();
-        return json(result).path("data").path("token").asText();
+        return json(result).path("data");
     }
 
     /** 注册一个全新患者并返回它的 token。用例之间不共享患者，免得撞 V5 的占号唯一键。 */

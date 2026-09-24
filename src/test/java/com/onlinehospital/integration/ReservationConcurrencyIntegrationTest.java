@@ -353,7 +353,7 @@ class ReservationConcurrencyIntegrationTest {
         return "it-%s-%d-%d".formatted(RUN, scheduleId, index);
     }
 
-    /** 插一行只有本测试会碰的排班，返回自增主键。 */
+    /** 插一行只有本测试会碰的排班，返回自增主键，并把这个 id 在 Redis 里的残留清干净。 */
     private long insertSchedule() {
         jdbcTemplate.update("""
                 INSERT INTO schedule (doctor_id, department_id, work_date, period, total_slots, remaining_slots)
@@ -363,6 +363,26 @@ class ReservationConcurrencyIntegrationTest {
                 SELECT id FROM schedule WHERE doctor_id = ? AND work_date = ? AND period = 'AM'
                 """, Long.class, DOCTOR_ID, WORK_DATE);
         assertThat(id).as("刚插进去的排班读不回来").isNotNull();
+
+        // schedule.id 是**这个库自己的自增**，而 Redis 是所有库共用的一个 —— 两个 id 空间
+        // 各自独立地发出同一批小整数，于是会撞车。撞车的具体形状：
+        //
+        //   1. 某行排班被删掉，它的 oh:slot:stock:<id> 还在（STOCK_TTL = 2 天，比行长得多）；
+        //   2. 这个库的自增把同一个 id 发给一行**新的**排班；
+        //   3. warmUp 用的是 setIfAbsent，撞上那条残留键直接返回 false。
+        //
+        // 实测：dev 库活着的 schedule 是 2..129 共 84 行，而 Redis 里正好躺着
+        // 43, 68-70, 79-80, 85-89, 94-107, 112-118, 123-129 —— 就是 2..129 里缺掉的那 45 个 id。
+        // 2026-09-24 本机 4/4 红就是这么来的：一个纯按迁移建出来的库 schedule id 只到 42，
+        // 下一个正好是 43，而 43 的键还活着。CI 的 Redis 是全新的，所以那边一直绿。
+        //
+        // 收尾的 cleanUp 救不了这个 —— 它删的是**本测试自己**造的那几个 id，而残留键是别人的。
+        // 比红更坏的是 coldRedisPathNeverOversells：有残留时它会**静默地**跑成热路径，
+        // 用例照过，测的却不是它写的那件事（对照跑实测：埋键后它跟着红，而它是那批里唯一「通过」的）。
+        //
+        // 删的是这一行**刚拿到**的 id：它不可能属于任何活着的排班（自增不会发已存在的 id），
+        // 所以只可能命中上面那种跨库残留。
+        redis.delete(List.of(RedisKeys.slotStock(id), RedisKeys.slotTotal(id), RedisKeys.slotSeq(id)));
         return id;
     }
 
