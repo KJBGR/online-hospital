@@ -5,10 +5,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.stereotype.Service;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
@@ -52,16 +54,36 @@ public class SlotStockService {
 
     public SlotStockService(StringRedisTemplate redis) {
         this.redis = redis;
+        this.reserveScript = load("lua/slot_reserve.lua");
+        this.releaseScript = load("lua/slot_release.lua");
+    }
 
-        DefaultRedisScript<Long> reserve = new DefaultRedisScript<>();
-        reserve.setLocation(new ClassPathResource("lua/slot_reserve.lua"));
-        reserve.setResultType(Long.class);
-        this.reserveScript = reserve;
-
-        DefaultRedisScript<Long> release = new DefaultRedisScript<>();
-        release.setLocation(new ClassPathResource("lua/slot_release.lua"));
-        release.setResultType(Long.class);
-        this.releaseScript = release;
+    /**
+     * 把脚本读成字符串再交给 {@link RedisScript#of}，**不要**用
+     * {@code DefaultRedisScript.setLocation(Resource)}。
+     *
+     * <p>后者每次 {@code execute} 都会调一次 {@code getSha1()}，而 Resource 源的
+     * {@code getSha1()} 不缓存 —— 每次都重新打开 classpath 文件、读完、再算一遍 SHA1。
+     * String 源走的是 {@code StaticScriptSource}，sha1 算一次就留住。
+     *
+     * <p>2026-09-24 实测（`target/call-path-breakdown.txt`，单线程串行、倒序重跑两轮）：
+     *
+     * <pre>
+     * DefaultRedisScript(ClassPathResource).getSha1()   120.6 / 133.1 µs
+     * RedisScript.of(String).getSha1()                    0.1 /   0.1 µs
+     * tryReserve：Resource 源 638.0 / 2034.4 µs  vs  String 源 394.0 / 1256.2 µs  → 两轮都是 1.62×
+     * </pre>
+     *
+     * 每一次号源扣减都白烧掉上百微秒去重读一个内容从不变化的文件 ——
+     * 而这段代码存在的意义正是扛并发。
+     */
+    private static RedisScript<Long> load(String classpathLocation) {
+        try (InputStream in = new ClassPathResource(classpathLocation).getInputStream()) {
+            return RedisScript.of(new String(in.readAllBytes(), StandardCharsets.UTF_8), Long.class);
+        } catch (IOException ex) {
+            // 读不出来就没有号源扣减，启动时就该炸；拖到第一次抢号才炸会被误读成并发问题
+            throw new IllegalStateException("Lua 脚本读不出来：" + classpathLocation, ex);
+        }
     }
 
     /**
