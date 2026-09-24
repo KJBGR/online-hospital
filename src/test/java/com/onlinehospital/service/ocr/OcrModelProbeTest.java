@@ -49,8 +49,16 @@ class OcrModelProbeTest {
     /** 视觉调用比文本调用贵且慢，3 次够看出「是否稳定」，再多花的 token 换不来新信息。 */
     private static final int ROUNDS = 3;
 
-    /** 与 application.yml 的 {@code app.llm.timeout-ms} 默认值对齐 —— 量出来的余量要对着它算。 */
-    private static final int LLM_TIMEOUT_MS = 8_000;
+    /**
+     * 与 application.yml 的 {@code app.llm.timeout-ms} **同一份契约**：那边写的是
+     * {@code ${LLM_TIMEOUT_MS:8000}}，所以这里也读同一个环境变量、同一个默认值 ——
+     * 量出来的余量才对得上「线上真的会用多少秒」。
+     *
+     * <p>写成硬编码 8000 会让这个探针**永远不可能通过**：2026-09-24 在硅基流动上实测
+     * {@code Qwen/Qwen3-VL-32B-Instruct} 三次带图调用是 5081 / 17862 / 48992ms，
+     * 全部超 8s。要量真实耗时就设 {@code LLM_TIMEOUT_MS=60000} 再跑，别改这个字面量。
+     */
+    private static final int LLM_TIMEOUT_MS = intEnv("LLM_TIMEOUT_MS", 8_000);
 
     /**
      * 画在图上的那张处方。
@@ -179,6 +187,19 @@ class OcrModelProbeTest {
     private static String env(String key, String fallback) {
         String value = read(key);
         return value.isBlank() ? fallback : value;
+    }
+
+    /** 与 application.yml 的 {@code ${LLM_TIMEOUT_MS:8000}} 同一套解析：空值回落默认，非数字直接报错。 */
+    private static int intEnv(String key, int fallback) {
+        String value = read(key);
+        if (value.isBlank()) {
+            return fallback;
+        }
+        try {
+            return Integer.parseInt(value);
+        } catch (NumberFormatException ex) {
+            throw new IllegalStateException("环境变量 " + key + " 不是整数：" + value, ex);
+        }
     }
 
     private static String read(String key) {
