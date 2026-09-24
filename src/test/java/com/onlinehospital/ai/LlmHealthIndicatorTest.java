@@ -105,9 +105,13 @@ class LlmHealthIndicatorTest {
         when(llmClient.enabled()).thenReturn(true);
         when(llmClient.configured()).thenReturn(true);
         when(llmClient.model()).thenReturn("qwen-plus");
-        when(llmClient.lastFailure()).thenReturn(
-                new LlmUnavailableException(LlmUnavailableException.Reason.TIMEOUT, "超时"),
-                null);
+        // 链式 thenReturn 而不是 thenReturn(ex, null)：后者是 varargs 的「首值 + 其余」重载，
+        // 末位那个裸 null 让编译器只能挑出类型不精确的重载（javac 会为此报
+        // "non-varargs call of varargs method"）。转成单参重载既让意图显式 ——
+        // 「第一次抛超时，之后就正常了」—— 也把这条告警消掉。
+        when(llmClient.lastFailure())
+                .thenReturn(new LlmUnavailableException(LlmUnavailableException.Reason.TIMEOUT, "超时"))
+                .thenReturn((LlmUnavailableException) null);
         when(llmClient.lastSuccessAt()).thenReturn(Instant.parse("2026-09-23T10:00:00Z"));
 
         assertThat(indicator.health().getStatus()).isEqualTo(Status.DOWN);

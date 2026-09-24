@@ -5,6 +5,7 @@ import com.onlinehospital.messaging.payload.ConsultationNotificationEvent;
 import com.onlinehospital.messaging.payload.ReviewTask;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.springframework.boot.autoconfigure.kafka.KafkaProperties;
+import org.springframework.boot.ssl.SslBundles;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
@@ -34,16 +35,18 @@ import java.util.Map;
  * {@code spring.kafka.consumer.*} 会被自动配置的工厂读走，而自定义的工厂读不到 ——
  * 于是 yml 里明明写着 {@code enable-auto-commit: false}，实际跑起来却是自动提交，
  * 而且没有任何地方会报错。这正是本仓库反复标记的「配置项看似生效、实则零读者」。
- * 所以这里 {@code buildConsumerProperties()} 把 Boot 解析好的整套参数拿过来做底，
+ * 所以这里 {@code buildConsumerProperties(SslBundles)} 把 Boot 解析好的整套参数拿过来做底，
  * 只覆盖每个工厂真正不同的那几项（group.id 与目标类型）。
  */
 @Configuration
 public class KafkaConsumerConfig {
 
     private final KafkaProperties kafkaProperties;
+    private final SslBundles sslBundles;
 
-    public KafkaConsumerConfig(KafkaProperties kafkaProperties) {
+    public KafkaConsumerConfig(KafkaProperties kafkaProperties, SslBundles sslBundles) {
         this.kafkaProperties = kafkaProperties;
+        this.sslBundles = sslBundles;
     }
 
     // ------------------------------------------------------------------ 审方：不能丢
@@ -134,7 +137,11 @@ public class KafkaConsumerConfig {
             Class<T> payloadType, DefaultErrorHandler errorHandler, String groupId,
             boolean deliveryAttemptHeader) {
 
-        Map<String, Object> props = new HashMap<>(kafkaProperties.buildConsumerProperties());
+        // 无参的 buildConsumerProperties() 已被标记移除，替代品要求显式传入 SslBundles。
+        // 这里传容器里那个真的，而不是 null：本项目没配 spring.kafka.ssl.bundle，两者今天
+        // 等价，但传 null 等于把「SSL bundle 走默认」钉死在代码里 —— 哪天 yml 里加上一个，
+        // 只有这一处会静默地不生效，而它看起来和别处没有任何区别。
+        Map<String, Object> props = new HashMap<>(kafkaProperties.buildConsumerProperties(sslBundles));
         // group.id 每个工厂不同，其余全部继承 Boot 从 yml 解析出来的那套。
         props.put(ConsumerConfig.GROUP_ID_CONFIG, groupId);
         // 目标类型显式声明。不依赖消息头里的 __TypeId__：那是一条隐式契约 ——

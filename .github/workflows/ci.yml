@@ -29,7 +29,7 @@ jobs:
       TZ: Asia/Shanghai
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # Java 17 是 pom 里 <java.version> 的值；temurin + maven 缓存是 setup-java 的标准组合。
       - uses: actions/setup-java@v5
