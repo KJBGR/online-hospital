@@ -117,7 +117,7 @@ JPA 只做校验，**表结构一律走手写迁移**（[V1](src/main/resources/
 ### 认证、权限与限流
 [`security/`](src/main/java/com/onlinehospital/security/)
 
-JWT（`AuthFilter`）+ 方法级 `@RequireRole` / `@RateLimit`。有一条测试用反射强制**每个控制器方法要么带权限注解、要么在过滤器白名单里**（[`ControllerPermissionCoverageTest`](src/test/java/com/onlinehospital/controller/ControllerPermissionCoverageTest.java)）—— 忘了写注解等于匿名可调，这是唯一能自动发现它的办法。可见性失败一律报 `NOT_FOUND` 而不是 `403`：403 会确认「这个 id 存在，只是不给你看」。
+**自研无状态令牌**（`TokenService`，`v1.<payload>.<hmac>`，HMAC-SHA256）+ 方法级 `@RequireRole` / `@RateLimit`。**没有引 JWT 库，也没有 Spring Security** —— 这里需要的只是「服务端签发、服务端校验、不可伪造」，一个 HMAC 就够了（别在文档或简历里写成 JWT，面试会问是哪个库）。有一条测试用反射强制**每个控制器方法要么带权限注解、要么在过滤器白名单里**（[`ControllerPermissionCoverageTest`](src/test/java/com/onlinehospital/controller/ControllerPermissionCoverageTest.java)）—— 忘了写注解等于匿名可调，这是唯一能自动发现它的办法。可见性失败一律报 `NOT_FOUND` 而不是 `403`：403 会确认「这个 id 存在，只是不给你看」。
 
 限流是 Redis 令牌桶（Lua 原子），OCR 这类花 token 的接口单独设了更严的额度。
 
@@ -333,7 +333,7 @@ MockMvc 走的是同一套 DispatcherServlet + 过滤器链，但它**不经过 
 
 ```
 /actuator/health          → UP（db UP / redis 7.4.9 / llm disabled）
-POST /api/auth/login      → 200，拿到真 JWT（73 字符）
+POST /api/auth/login      → 200，拿到真 token（73 字符，v1.<payload>.<hmac>，**不是 JWT**）
 GET  /api/drugs?keyword=%E9%98%BF%E5%8F%B8%E5%8C%B9%E6%9E%97
                           → 200，items[0].name=阿司匹林肠溶片   ← 真 URI 解码
 GET  /api/nope/nothing    → 404 {"code":404,"message":"接口不存在：/api/nope/nothing"}
