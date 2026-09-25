@@ -40,7 +40,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class ApiRouteTableTest extends DevInfraHttpSupport {
 
     /**
-     * 冻结的路由表。41 条，来自 9 个控制器。
+     * 冻结的路由表。44 条，来自 11 个控制器。
      *
      * <p>按字符串排序，一行一条，改动时的 diff 才读得出来。
      */
@@ -56,6 +56,7 @@ class ApiRouteTableTest extends DevInfraHttpSupport {
             GET /api/consultations/{id}/verify
             GET /api/dead-letters
             GET /api/dead-letters/counts
+            GET /api/departments
             GET /api/drugs
             GET /api/drugs/{id}
             GET /api/drugs/{id}/interactions
@@ -64,10 +65,12 @@ class ApiRouteTableTest extends DevInfraHttpSupport {
             GET /api/prescriptions/consultation/{consultationId}
             GET /api/prescriptions/ocr/patient/{patientId}
             GET /api/prescriptions/ocr/{id}
+            GET /api/prescriptions/ocr/{id}/image
             GET /api/prescriptions/pending
             GET /api/prescriptions/{id}
             GET /api/schedules
             GET /api/schedules/{id}
+            GET /api/triage/suggestion
             POST /api/appointments
             POST /api/appointments/{id}/cancel
             POST /api/appointments/{id}/pay
@@ -93,7 +96,7 @@ class ApiRouteTableTest extends DevInfraHttpSupport {
     private RequestMappingHandlerMapping handlerMapping;
 
     @Test
-    @DisplayName("路由表冻结：41 条 /api/ 路由，多一条少一条都不行")
+    @DisplayName("路由表冻结：44 条 /api/ 路由，多一条少一条都不行")
     void theRouteTableIsExactlyWhatTheFrontendCalls() {
         Set<String> actual = actualRoutes();
         Set<String> expected = new TreeSet<>();
@@ -111,7 +114,7 @@ class ApiRouteTableTest extends DevInfraHttpSupport {
         assertThat(unexpected)
                 .as("这些是新增/改名的路由。是有意的话，请把 EXPECTED 与前端一起改掉")
                 .isEmpty();
-        assertThat(actual).hasSize(41);
+        assertThat(actual).hasSize(44);
     }
 
     /**
@@ -120,7 +123,7 @@ class ApiRouteTableTest extends DevInfraHttpSupport {
      * <p>上面那条断言「两边零差异」。它有一个只在一侧出问题时才成立的盲区：
      * 若 {@link #EXPECTED} 被谁清空（整段删掉、注释掉），而扫描又恰好失效，
      * 那就是两个空集相比 —— 永远绿。所以这里分别把两侧的最小事实各自钉住：
-     * 扫描侧必须真的扫到 {@code /api/} 路由，期望侧必须真的有 41 行。
+     * 扫描侧必须真的扫到 {@code /api/} 路由，期望侧必须真的有 44 行。
      */
     @Test
     @DisplayName("扫描侧与期望侧各自独立地非空 —— 两个空集相比是「零差异」的")
@@ -128,13 +131,14 @@ class ApiRouteTableTest extends DevInfraHttpSupport {
         assertThat(actualRoutes()).as("扫描侧").isNotEmpty();
         assertThat(EXPECTED.lines().map(String::trim).filter(line -> !line.isEmpty()).count())
                 .as("期望侧：EXPECTED 被清空了，上一条测试就会退化成「空 == 空」")
-                .isEqualTo(41);
+                .isEqualTo(44);
 
-        // 9 个控制器，任何一个整体消失都该在这里体现
+        // 11 个控制器，任何一个整体消失都该在这里体现。
+        // 一级路径只有 10 条，因为 PrescriptionOcrController 与 PrescriptionController 共用 /api/prescriptions
         assertThat(actualRoutes().stream().map(route -> route.split(" ")[1].split("/")[2]).distinct().toList())
                 .as("挂载在 /api/ 下的一级路径")
                 .containsExactlyInAnyOrder("appointments", "auth", "consultations", "dead-letters",
-                        "drugs", "notifications", "prescriptions", "schedules");
+                        "departments", "drugs", "notifications", "prescriptions", "schedules", "triage");
 
         // 过滤器真的在过滤：/error 是 Spring 自己的，不该混进这张表
         assertThat(actualRoutes()).allMatch(route -> route.split(" ")[1].startsWith("/api/"));

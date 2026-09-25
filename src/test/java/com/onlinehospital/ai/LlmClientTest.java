@@ -14,9 +14,14 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -54,6 +59,16 @@ class LlmClientTest {
     private final AtomicReference<String> requestBody = new AtomicReference<>();
     private volatile Responder responder = ok(content("ok"));
 
+    /**
+     * 桩侧**同时**在处理中的请求数，以及它的历史峰值。
+     *
+     * <p>并发上限这类断言不能靠「客户端说自己限住了」—— 那是自己证自己。
+     * 计数放在服务的这一侧，量的是「上游真的同时看到了几个请求」，才是那个上限
+     * 真正承诺的东西（它承诺的是别把上游打爆，不是别把线程池占满）。
+     */
+    private final AtomicInteger serverInFlight = new AtomicInteger();
+    private final AtomicInteger serverMaxInFlight = new AtomicInteger();
+
     @BeforeEach
     void startServer() throws IOException {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -64,6 +79,7 @@ class LlmClientTest {
         });
         server.createContext("/", exchange -> {
             requests.incrementAndGet();
+            serverMaxInFlight.accumulateAndGet(serverInFlight.incrementAndGet(), Math::max);
             authHeader.set(exchange.getRequestHeaders().getFirst("Authorization"));
             requestBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
             try {
@@ -71,6 +87,7 @@ class LlmClientTest {
             } catch (IOException | RuntimeException ex) {
                 // 超时用例里客户端会先断开，桩写回失败是预期的，不是被测代码的问题
             } finally {
+                serverInFlight.decrementAndGet();
                 exchange.close();
             }
         });
@@ -393,10 +410,143 @@ class LlmClientTest {
         assertThat(client.lastFailure()).isNull();
     }
 
+    // ---- 在飞并发上限 ----
+
+    @Test
+    @DisplayName("上限真的限住了上游看到的并发：上限 3 时能到 2 以上，上限 1 时桩侧同时只会有 1 个")
+    void theInFlightCapActuallyBoundsWhatTheUpstreamSees() throws Exception {
+        int withCapThree = maxUpstreamConcurrencyUnderAThreeWayBurst(3);
+        int withCapOne = maxUpstreamConcurrencyUnderAThreeWayBurst(1);
+
+        // 对照组：没有它，下面那条「恰好是 1」可能只是因为桩自己就是串行处理的，
+        // 那样这个测试什么都没测到，却在删掉信号量之后依然全绿。
+        assertThat(withCapThree)
+                .as("三个调用同时出发、上限是 3，上游应当真的同时看到 2 个以上 —— 对不上就说明这个测法无效")
+                .isGreaterThanOrEqualTo(2);
+        assertThat(withCapOne)
+                .as("上限 1 时上游同时处理的请求数必须恰好是 1：这是「别把上游打爆」这句话的全部内容")
+                .isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("拿不到配额：抛 TIMEOUT，且这次调用**没有被发出**（配额是在发送之前抢的）")
+    void saturationFailsWithoutSendingTheRequest() throws Exception {
+        // 桩回得很慢，于是持有名额的那次调用会在读超时上耗掉三整轮（首次 + 2 次重试），
+        // 全程不放手 —— 配额是跨整个重试序列握着的。3 × 200ms 的持有时间
+        // 远长于下面那个 200ms 的等配额预算，所以谁先放弃是确定的，不靠抢跑。
+        responder = exchange -> {
+            sleepQuietly(600);
+            send(exchange, 200, content("ok"));
+        };
+        LlmClient client = client(true, KEY, 200, 2, 1);
+
+        ExecutorService holder = Executors.newSingleThreadExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "llm-saturation-holder");
+            thread.setDaemon(true);
+            return thread;
+        });
+        try {
+            Future<LlmReply> occupying = holder.submit(() -> client.chat("s", "u"));
+            waitUntilTheFirstRequestIsInFlight();
+
+            LlmUnavailableException ex = catchOf(() -> client.chat("s", "u"));
+
+            assertThat(ex.reason()).isEqualTo(LlmUnavailableException.Reason.TIMEOUT);
+            assertThat(ex.getMessage())
+                    .as("这条消息把「等不到配额」与「发出去了没读回来」分开 —— 两者的修法完全不同")
+                    .contains("max-concurrency=1")
+                    .contains("没有被发出");
+            assertThat(requests)
+                    .as("等不到配额的调用不该出现在上游；这里只应有那个占着名额的第一轮请求")
+                    .hasValue(1);
+
+            // 持有者最终也会因读超时放弃，并且它拿到的同样是 TIMEOUT（不是别的归类）
+            assertThatThrownBy(occupying::get)
+                    .hasCauseInstanceOf(LlmUnavailableException.class);
+        } finally {
+            holder.shutdownNow();
+        }
+    }
+
+    @Test
+    @DisplayName("max-concurrency < 1 在构造期就炸 —— 它的表现是「模型服务全挂」，而实际是配置写错了")
+    void aNonPositiveConcurrencyCapFailsAtConstruction() {
+        assertThatThrownBy(() -> client(true, KEY, 3_000, 0, 0))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("max-concurrency");
+    }
+
+    /**
+     * 三个调用尽量同时出发，返回桩侧观察到的最大并发。
+     *
+     * <p>用闸门而不是 {@code invokeAll}：要的是「三个都在飞」这个状态，
+     * 谁先谁后无所谓，让它们在同一毫秒附近出发最接近真实的突发。
+     */
+    private int maxUpstreamConcurrencyUnderAThreeWayBurst(int maxConcurrency) throws Exception {
+        resetUpstreamCounters();
+        responder = exchange -> {
+            sleepQuietly(250);
+            send(exchange, 200, content("ok"));
+        };
+        LlmClient client = client(true, KEY, 5_000, 0, maxConcurrency);
+
+        CountDownLatch gate = new CountDownLatch(1);
+        ExecutorService callers = Executors.newFixedThreadPool(3, runnable -> {
+            Thread thread = new Thread(runnable, "llm-burst-caller");
+            thread.setDaemon(true);
+            return thread;
+        });
+        try {
+            List<Future<String>> replies = new ArrayList<>();
+            for (int i = 0; i < 3; i++) {
+                replies.add(callers.submit(() -> {
+                    gate.await();
+                    return client.chat("s", "u").text();
+                }));
+            }
+            gate.countDown();
+            for (Future<String> reply : replies) {
+                assertThat(reply.get(20, TimeUnit.SECONDS))
+                        .as("被限流不等于被拒 —— 上限之下每一个调用最终都该拿到结果")
+                        .isEqualTo("ok");
+            }
+        } finally {
+            callers.shutdownNow();
+        }
+        return serverMaxInFlight.get();
+    }
+
+    /** 两轮对照共用同一个桩，峰值要分开数，否则第二轮会被第一轮的峰值顶住。 */
+    private void resetUpstreamCounters() {
+        serverInFlight.set(0);
+        serverMaxInFlight.set(0);
+    }
+
+    /** 等到桩真的收到了第一个请求 —— 那时持有者已经握着名额进了发送。 */
+    private void waitUntilTheFirstRequestIsInFlight() {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (requests.get() == 0) {
+            if (System.nanoTime() > deadline) {
+                throw new AssertionError("10s 内没等到第一个请求到达桩 —— 被测路径没有按预期发出调用");
+            }
+            sleepQuietly(5);
+        }
+    }
+
     // ---- 桩与辅助 ----
 
     private LlmClient client(boolean enabled, String key, int timeoutMs, int maxRetries) {
         return new LlmClient(enabled, key, baseUrl, MODEL, timeoutMs, maxRetries);
+    }
+
+    /**
+     * 走七参构造器，把在飞上限压到指定值。
+     *
+     * <p>四参的那个保留不动，是刻意的：它调的正是六参构造器，
+     * 也就是「不问上限时行为与从前一模一样」这句话的证据。
+     */
+    private LlmClient client(boolean enabled, String key, int timeoutMs, int maxRetries, int maxConcurrency) {
+        return new LlmClient(enabled, key, baseUrl, MODEL, timeoutMs, maxRetries, maxConcurrency);
     }
 
     private static Responder ok(String body) {

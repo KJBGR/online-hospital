@@ -7,6 +7,7 @@ import com.onlinehospital.ai.LlmClient;
 import com.onlinehospital.ai.LlmUnavailableException;
 import com.onlinehospital.common.BizException;
 import com.onlinehospital.common.ErrorCode;
+import com.onlinehospital.common.Hashes;
 import com.onlinehospital.domain.entity.Consultation;
 import com.onlinehospital.domain.entity.Drug;
 import com.onlinehospital.domain.entity.PrescriptionOcr;
@@ -23,11 +24,8 @@ import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -193,7 +191,7 @@ public class PrescriptionOcrService {
      */
     public OcrResult recognize(Long patientId, Long consultationId, byte[] image) {
         ImageFormat format = requireSupportedImage(image);
-        String sha256 = sha256Hex(image);
+        String sha256 = Hashes.sha256Hex(image);
 
         // 先落图、再落库。反过来的话，图片写失败会留下一条指向不存在文件的记录 ——
         // 而那种记录看上去是成功的。多出来的孤儿文件无害：内容寻址，重传即覆盖。
@@ -269,6 +267,43 @@ public class PrescriptionOcrService {
                 .orElseThrow(() -> new BizException(ErrorCode.NOT_FOUND, "识别记录不存在"));
         requireVisible(row, actor);
         return viewOf(row);
+    }
+
+    /**
+     * 回读原图的字节，以及按**内容**嗅探出的 mediaType。
+     *
+     * <p>可见性走的是和 {@link #find} 同一个 {@code requireVisible} —— 图片比元数据更敏感，
+     * 元数据的可见性判断在这里一个字都不能松。
+     *
+     * <p>格式按内容判，不看 {@code image_ref} 的后缀：后缀是我们写入那一刻写的，
+     * 它是**当时的结论**；而这些字节才是此刻唯一一直成立的事实。
+     * 两者不一致时（有人手工往目录里放了文件）应当听字节的。
+     *
+     * <p>嗅不出格式说明存储目录里有一份不是本应用写进去的东西，这不该安静地
+     * 降级成 {@code application/octet-stream} 发给浏览器 —— 那会让一份损坏的数据
+     * 看起来只是一个下载而不是一个问题。
+     */
+    public StoredImage findImage(Long id, CurrentUser actor) {
+        PrescriptionOcr row = ocrRepository.findById(id)
+                .orElseThrow(() -> new BizException(ErrorCode.NOT_FOUND, "识别记录不存在"));
+        requireVisible(row, actor);
+
+        byte[] bytes = imageStore.read(row.getImageRef());
+        ImageFormat format = ImageFormat.sniff(bytes).orElseThrow(() -> {
+            log.error("识别记录 {} 的图片字节不属于任何受支持的格式，ref={}", id, row.getImageRef());
+            return new BizException(ErrorCode.INTERNAL, "存储的图片格式无法识别");
+        });
+        return new StoredImage(bytes, format.mediaType());
+    }
+
+    /**
+     * 一条可以原样发给客户端的图片。
+     *
+     * <p>{@code bytes} 是数组，所以这个 record 的 {@code equals} 是**引用比较**。
+     * 它只在服务层与控制器之间传一次、从不进集合，所以没有实际影响 ——
+     * 写在这里是防止哪天有人拿它当 Map 的键。
+     */
+    public record StoredImage(byte[] bytes, String mediaType) {
     }
 
     /** 某位患者的识别历史。只允许本人与药师/管理员看 —— 这里没有「按 id 传别人」的口子。 */
@@ -436,15 +471,6 @@ public class PrescriptionOcrService {
         // 解析器解释它，因此不需要第二份「结构 → JSON」的转换代码。
         return MAPPER.convertValue(node, new TypeReference<Map<String, Object>>() {
         });
-    }
-
-    private static String sha256Hex(byte[] bytes) {
-        try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
-        } catch (NoSuchAlgorithmException ex) {
-            // SHA-256 是 JDK 必须实现的算法，走到这里说明运行环境被改坏了
-            throw new IllegalStateException("运行环境缺少 SHA-256", ex);
-        }
     }
 
     private static Integer elapsed(long startedAt) {

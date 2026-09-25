@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
@@ -24,6 +25,8 @@ import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
@@ -63,12 +66,31 @@ public class LlmClient {
 
     private static final int ERROR_BODY_EXCERPT = 300;
 
+    /** 不配 {@code app.llm.max-concurrency} 时的在飞上限。理由见字段注释。 */
+    private static final int DEFAULT_MAX_CONCURRENCY = 4;
+
     private final boolean enabled;
     private final String apiKey;
     private final String baseUrl;
     private final String endpoint;
     private final String model;
     private final int maxRetries;
+    private final int timeoutMs;
+    private final int maxConcurrency;
+
+    /**
+     * 在飞的模型调用数上限。
+     *
+     * <b>它限的不是「有几个维度在跑」。</b>那个数是 {@code app.review.max-concurrency}（8），
+     * 限的是维度的线程池 —— 而一个维度只发一次模型调用，更关键的是**另一个调用方
+     * 根本不在那个池里**：处方 OCR 走 {@code chatJsonWithImage}，跑在请求线程上，
+     * 池的容量对它一个字符的约束都没有。所以有了这个信号量，两个调用方才都真的被限住。
+     *
+     * <b>公平模式是有意的。</b>非公平时排队中的线程可能被新来的请求反复插队，
+     * 而新来的多半是 OCR —— 于是并发压力大时先被饿死的是审方。审方是安全判定，
+     * 它不该输给「患者重新拍一张」。
+     */
+    private final Semaphore inFlight;
 
     private final RestClient restClient;
 
@@ -76,12 +98,29 @@ public class LlmClient {
     private final AtomicReference<LlmUnavailableException> lastFailure = new AtomicReference<>();
     private volatile Instant lastSuccessAt;
 
+    /**
+     * 六参构造器，**给测试用的**（{@code LlmClientTest} 有十来处直接 new 它）。
+     * Spring 走的是下面那个七参的，见它的 {@code @Autowired}。
+     */
+    public LlmClient(boolean enabled, String apiKey, String baseUrl, String model,
+                     int timeoutMs, int maxRetries) {
+        this(enabled, apiKey, baseUrl, model, timeoutMs, maxRetries, DEFAULT_MAX_CONCURRENCY);
+    }
+
+    /**
+     * Spring 用这个。
+     *
+     * <p>{@code @Autowired} 是必须的：有两个构造器时，Spring 不会替你猜哪一个是装配用的，
+     * 歧义的结果是启动直接失败。标注一个，就是在明确回答这个问题。
+     */
+    @Autowired
     public LlmClient(@Value("${app.llm.enabled:false}") boolean enabled,
                      @Value("${app.llm.api-key:}") String apiKey,
                      @Value("${app.llm.base-url:}") String baseUrl,
                      @Value("${app.llm.model:qwen-plus}") String model,
                      @Value("${app.llm.timeout-ms:20000}") int timeoutMs,
-                     @Value("${app.llm.max-retries:2}") int maxRetries) {
+                     @Value("${app.llm.max-retries:2}") int maxRetries,
+                     @Value("${app.llm.max-concurrency:" + DEFAULT_MAX_CONCURRENCY + "}") int maxConcurrency) {
         if (baseUrl == null || baseUrl.isBlank()) {
             throw new IllegalArgumentException("app.llm.base-url 不能为空");
         }
@@ -92,11 +131,18 @@ public class LlmClient {
         if (maxRetries < 0) {
             throw new IllegalArgumentException("app.llm.max-retries 不能为负，实际为 " + maxRetries);
         }
+        if (maxConcurrency < 1) {
+            throw new IllegalArgumentException("app.llm.max-concurrency 必须 >= 1，实际为 " + maxConcurrency
+                    + " —— 0 会让每一次模型调用都在等待时超时，表现是「模型服务全挂」而实际是配置写错了");
+        }
         this.enabled = enabled;
         this.apiKey = apiKey == null ? "" : apiKey.trim();
         this.baseUrl = trimTrailingSlash(baseUrl.trim());
         this.model = model;
         this.maxRetries = maxRetries;
+        this.timeoutMs = timeoutMs;
+        this.maxConcurrency = maxConcurrency;
+        this.inFlight = new Semaphore(maxConcurrency, true);
         // 启动时就校验地址，别等到第一次调用才发现写错了 —— 那时错误发生在审方线程里，
         // 表现是「某个维度偶尔 ERROR」，没人会想到是配置里的一个错字。
         this.endpoint = URI.create(this.baseUrl + "/chat/completions").toString();
@@ -187,8 +233,55 @@ public class LlmClient {
         return retrying(() -> send(system, imageMessage(user, image, mediaType), model));
     }
 
+    /**
+     * 并发闸门 + 重试循环。{@link #chat} 与 {@link #chatWithImage} 都汇到这里，
+     * 所以**两个调用方共用同一个上限** —— 这正是要的效果：OCR 与审方抢的是同一份
+     * 上游配额，分两个信号量只会让总量重新变成两倍。
+     *
+     * <p><b>配额在整个重试序列期间一直握着</b>，不在两次尝试之间放掉。
+     * 否则「重试」会变成「同时多开几个请求」，而上限约束的是在飞请求数 ——
+     * 一个正在指数的调用松开配额再抢回来，等于自己给自己开了后门。
+     * 代价是一次重试中的调用占着名额更久，这是刻意的保守方向。
+     *
+     * <p><b>拿不到配额时不重试</b>：等不到就是等不到，「再等一轮」等价于把超时调大，
+     * 而把超时调大正是这个参数要防的事。让调用方立刻看到 TIMEOUT 并自己决定
+     * （审方那条路是转人工，一条都不放行），比在这里堆一个无上限的队列安全。
+     */
     private LlmReply retrying(Supplier<LlmReply> sender) {
         requireUsable();
+        acquireSlot();
+        try {
+            return attemptUntilGivingUp(sender);
+        } finally {
+            inFlight.release();
+        }
+    }
+
+    /**
+     * 拿一个在飞配额，拿不到就抛 {@code TIMEOUT}。
+     *
+     * <p>等待时间就用模型超时那个值：这个类里只有一个「我们愿意为一次调用等多久」的概念，
+     * 再引入第二个旋钮只会让人在排障时多猜一个变量。等不到配额的 {@code TIMEOUT}
+     * 与读响应的 {@code TIMEOUT} 在消息里分得清清楚楚（一个是「没发出去」，一个是「发出去了没读回来」），
+     * 因为排障时要做的事完全不同。
+     */
+    private void acquireSlot() {
+        try {
+            if (!inFlight.tryAcquire(timeoutMs, TimeUnit.MILLISECONDS)) {
+                throw new LlmUnavailableException(LlmUnavailableException.Reason.TIMEOUT,
+                        "在飞的模型调用已达上限（app.llm.max-concurrency=" + maxConcurrency
+                                + "），等待 " + timeoutMs + "ms 仍未拿到配额；这次调用**没有被发出**");
+            }
+        } catch (InterruptedException ex) {
+            // 中断多半来自外层预算取消或应用关闭。复位标志位让调用方的池能正常收敛，
+            // 然后如实报成 TIMEOUT —— 它确实没拿到执行机会。
+            Thread.currentThread().interrupt();
+            throw new LlmUnavailableException(LlmUnavailableException.Reason.TIMEOUT,
+                    "等待模型调用配额时被中断（外层预算取消或应用正在关闭）；这次调用**没有被发出**", ex);
+        }
+    }
+
+    private LlmReply attemptUntilGivingUp(Supplier<LlmReply> sender) {
         for (int attempt = 0; ; attempt++) {
             try {
                 LlmReply reply = sender.get();

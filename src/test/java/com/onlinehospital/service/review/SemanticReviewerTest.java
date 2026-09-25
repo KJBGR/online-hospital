@@ -9,21 +9,26 @@ import com.onlinehospital.domain.entity.Prescription;
 import com.onlinehospital.domain.entity.PrescriptionItem;
 import com.onlinehospital.domain.enums.ReviewDimension;
 import com.onlinehospital.domain.enums.ReviewVerdict;
+import com.onlinehospital.repository.DrugInteractionRepository;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.dao.DataAccessResourceFailureException;
 
 import java.math.BigDecimal;
 import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyCollection;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
@@ -31,7 +36,8 @@ import static org.mockito.Mockito.when;
  * 不是「模型说了什么」，而是「模型没说的时候我们怎么办」：
  *
  * <ul>
- *   <li>模型不可用 → ERROR（处方留待审转人工），**绝不能是 PASS**。</li>
+ *   <li>模型不可用 → 先跑一次本地保守兜底：查到多跳严重路径就是 BLOCK，
+ *       查不到就是 ERROR（处方留待审转人工）。**两种都不是 PASS。**</li>
  *   <li>模型答了读不懂的话 → ERROR，**不是 BLOCK**（驳回要医生改方重提，代价不对称）。</li>
  *   <li>模型答「ERROR」「SKIPPED」 → 不认。那是我们自己的执行状态，让它写出来汇总层会读错。</li>
  *   <li>配置关掉 → SKIPPED，**不是 ERROR**，否则每张处方都停在待审。</li>
@@ -47,6 +53,9 @@ class SemanticReviewerTest {
 
     @Mock
     private LlmClient llmClient;
+
+    @Mock
+    private DrugInteractionRepository interactionRepository;
 
     // ---------------------------------------------------------------- 失败契约
 
@@ -280,7 +289,199 @@ class SemanticReviewerTest {
                 .contains("信息不足或把握不大时给 WARN");
     }
 
+    // ---------------------------------------------------------------- 收敛式降级
+
+    @Test
+    @DisplayName("模型挂了但图里有一条多跳 MAJOR 路径 → BLOCK，明细里写清是兜底判的、原始失败原因也留着")
+    void theFallbackBlocksOnASevereMultiHopPath() {
+        modelFailsWith(LlmUnavailableException.Reason.TIMEOUT, "读超时 8000ms");
+        // 深度 2、两端都在处方内：这正是「中间体不在处方里」的那种传导路径的形状
+        when(interactionRepository.findReachableWithin(anyCollection(), anyInt()))
+                .thenReturn(List.of(path(1L, 2L, "MAJOR", 2)));
+
+        ReviewDimensionResult result = fallbackReviewer().review(twoDrugContext());
+
+        assertThat(result.verdict()).isEqualTo(ReviewVerdict.BLOCK);
+        assertThat(result.dimension()).isEqualTo(ReviewDimension.SEMANTIC);
+        assertThat(result.score()).as("BLOCK 的分数由我们自己的表定").isEqualTo(100);
+
+        Map<String, Object> note = result.detail().get(0);
+        assertThat(String.valueOf(note.get("fallback"))).contains("兜底");
+        assertThat(String.valueOf(note.get("failureReason"))).isEqualTo("TIMEOUT");
+        assertThat(String.valueOf(note.get("failureMessage"))).contains("读超时 8000ms");
+
+        // 明细要能让药师复核「凭什么这么判」—— 一行 SEMANTIC=BLOCK 本身既不能确认也不能反驳
+        assertThat(result.detail()).hasSize(2);
+        Map<String, Object> hit = result.detail().get(1);
+        assertThat(hit.get("depth")).isEqualTo(2);
+        assertThat(hit.get("direct")).isEqualTo(false);
+        assertThat(hit.get("severity")).isEqualTo("MAJOR");
+        assertThat(hit.get("fromDrugName")).as("药名要去 context 里查回来，明细里不能只有 id").isEqualTo("阿司匹林");
+        assertThat(hit.get("toDrugName")).isEqualTo("华法林");
+        assertThat(String.valueOf(hit.get("fallback"))).as("这一条本身就要写明它没经过模型复核").contains("未经模型复核");
+    }
+
+    @Test
+    @DisplayName("兜底只会给出 BLOCK 或 ERROR —— 「不确定」一律落到转人工，绝不落成 PASS/WARN")
+    void theFallbackNeverRelaxes() {
+        modelFailsWith(LlmUnavailableException.Reason.HTTP_ERROR, "503");
+
+        record Case(String why, DrugInteractionRepository.InteractionPath path,
+                    ReviewVerdict expected) {
+        }
+        List<Case> cases = List.of(
+                new Case("一条路径都没有", null, ReviewVerdict.ERROR),
+                new Case("深度 1（那就是直接边，本该由相互作用维判定）", path(1L, 2L, "MAJOR", 1),
+                        ReviewVerdict.ERROR),
+                new Case("深度为 null（读不出来就不猜）", path(1L, 2L, "MAJOR", null), ReviewVerdict.ERROR),
+                new Case("MODERATE 只有 WARN，而 WARN 是放松", path(1L, 3L, "MODERATE", 2),
+                        ReviewVerdict.ERROR),
+                new Case("MINOR", path(1L, 3L, "MINOR", 2), ReviewVerdict.ERROR),
+                new Case("严重度是个我们不认识的值", path(1L, 3L, "SEVERE_ISH", 2), ReviewVerdict.ERROR),
+                new Case("严重度为 null", path(1L, 3L, "null", 2), ReviewVerdict.ERROR),
+                new Case("多跳 CONTRAINDICATED", path(1L, 3L, "CONTRAINDICATED", 2),
+                        ReviewVerdict.BLOCK));
+
+        for (Case sample : cases) {
+            when(interactionRepository.findReachableWithin(anyCollection(), anyInt()))
+                    .thenReturn(sample.path() == null ? List.of() : List.of(sample.path()));
+
+            ReviewVerdict verdict = fallbackReviewer().review(twoDrugContext()).verdict();
+
+            assertThat(verdict).as("兜底在「%s」时必须给出 %s", sample.why(), sample.expected())
+                    .isEqualTo(sample.expected());
+            assertThat(verdict)
+                    .as("兜底在「%s」时给出了 %s —— 相对 ERROR 这是放松，等于上游一挂就放行风险处方",
+                            sample.why(), verdict)
+                    .isNotIn(ReviewVerdict.PASS, ReviewVerdict.WARN);
+        }
+    }
+
+    @Test
+    @DisplayName("一参构造器（没有图可查）：兜底无处可查 → ERROR，且错误消息说明兜底也查过了")
+    void withoutAGraphTheFallbackStillLandsOnError() {
+        modelFailsWith(LlmUnavailableException.Reason.UNREACHABLE, "连不上");
+
+        ReviewDimensionResult result = new SemanticReviewer(llmClient).review(twoDrugContext());
+
+        assertThat(result.verdict()).isEqualTo(ReviewVerdict.ERROR);
+        assertThat(String.valueOf(result.detail().get(0).get("error")))
+                .contains("UNREACHABLE").contains("连不上").contains("转人工");
+    }
+
+    @Test
+    @DisplayName("查图的 SQL 也挂了（模型与库同时不可用）→ 吞掉异常、如实报 ERROR，而不是把栈抛出去")
+    void aBrokenGraphQueryStillLandsOnError() {
+        modelFailsWith(LlmUnavailableException.Reason.TIMEOUT, "读超时");
+        when(interactionRepository.findReachableWithin(anyCollection(), anyInt()))
+                .thenThrow(new DataAccessResourceFailureException("connection refused"));
+
+        ReviewDimensionResult result = fallbackReviewer().review(twoDrugContext());
+
+        assertThat(result.verdict()).isEqualTo(ReviewVerdict.ERROR);
+        assertThat(String.valueOf(result.detail().get(0).get("error"))).contains("TIMEOUT");
+    }
+
+    @Test
+    @DisplayName("单药处方不去查图 —— 一条边都不可能有，那次查询只是白跑")
+    void aSingleDrugPrescriptionDoesNotQueryTheGraph() {
+        modelFailsWith(LlmUnavailableException.Reason.TIMEOUT, "读超时");
+
+        ReviewDimensionResult result = new SemanticReviewer(llmClient, interactionRepository, 2)
+                .review(context());
+
+        assertThat(result.verdict()).isEqualTo(ReviewVerdict.ERROR);
+        verifyNoInteractions(interactionRepository);
+    }
+
+    @Test
+    @DisplayName("模型正常时一次都不查图 —— 兜底不是「每次都跑一遍」的第二条判定路径")
+    void theGraphIsOnlyTouchedWhenTheModelIsUnavailable() {
+        when(llmClient.enabled()).thenReturn(true);
+        when(llmClient.chatJson(anyString(), anyString())).thenReturn(node("{\"verdict\":\"PASS\"}"));
+
+        ReviewDimensionResult result = fallbackReviewer().review(twoDrugContext());
+
+        assertThat(result.verdict()).isEqualTo(ReviewVerdict.PASS);
+        verifyNoInteractions(interactionRepository);
+    }
+
     // ---------------------------------------------------------------- 辅助
+
+    private SemanticReviewer fallbackReviewer() {
+        return new SemanticReviewer(llmClient, interactionRepository, 2);
+    }
+
+    private void modelFailsWith(LlmUnavailableException.Reason reason, String message) {
+        when(llmClient.enabled()).thenReturn(true);
+        when(llmClient.chatJson(anyString(), anyString()))
+                .thenThrow(new LlmUnavailableException(reason, message));
+    }
+
+    /** 两药处方 —— 兜底的前提是「处方内至少两种药」，单药连查的必要都没有。 */
+    private static ReviewContext twoDrugContext() {
+        Drug aspirin = drug(1L, "阿司匹林");
+        Drug warfarin = drug(2L, "华法林");
+        List<PrescriptionItem> items = List.of(item(1L), item(2L));
+        return new ReviewContext(new Prescription(), items,
+                Map.of(1L, aspirin, 2L, warfarin), "房颤");
+    }
+
+    private static PrescriptionItem item(Long drugId) {
+        PrescriptionItem item = new PrescriptionItem();
+        item.setDrugId(drugId);
+        item.setDosage(new BigDecimal("1.000"));
+        item.setTimesPerDay(1);
+        return item;
+    }
+
+    private static Drug drug(Long id, String name) {
+        Drug drug = new Drug();
+        drug.setId(id);
+        drug.setName(name);
+        return drug;
+    }
+
+    /** 多跳路径的桩。严重度传字符串，正是原生查询回来的形状。 */
+    private static DrugInteractionRepository.InteractionPath path(Long from, Long to,
+                                                                String severity, Integer depth) {
+        return new DrugInteractionRepository.InteractionPath() {
+            @Override
+            public Long getFromDrugId() {
+                return from;
+            }
+
+            @Override
+            public Long getToDrugId() {
+                return to;
+            }
+
+            @Override
+            public String getSeverity() {
+                return severity;
+            }
+
+            @Override
+            public String getMechanism() {
+                return "CYP3A4";
+            }
+
+            @Override
+            public String getDescription() {
+                return "经代谢环节传导";
+            }
+
+            @Override
+            public Boolean getRequiresAction() {
+                return false;
+            }
+
+            @Override
+            public Integer getDepth() {
+                return depth;
+            }
+        };
+    }
 
     private ReviewDimensionResult reviewOf(String json) {
         when(llmClient.enabled()).thenReturn(true);

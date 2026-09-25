@@ -91,4 +91,70 @@ class LocalImageStoreTest {
                 .isInstanceOf(BizException.class)
                 .hasMessageContaining("处方图片写入失败");
     }
+
+    // ---------- 以下为读侧。写侧那条「路径不来自调用方」的性质在 read 上不成立，
+    // ---------- 所以校验必须落在这里，见 LocalImageStore.read 的 Javadoc。
+
+    @Test
+    @DisplayName("存进去再读回来，一字节不差 —— 这是 read 存在的全部意义")
+    void whatWasStoredComesBackByteForByte() {
+        LocalImageStore store = new LocalImageStore(tempDir.toString());
+        byte[] image = TestImages.png();
+
+        String ref = store.store(image, SHA, ImageFormat.PNG);
+        assertThat(store.read(ref)).isEqualTo(image);
+    }
+
+    @Test
+    @DisplayName("路径穿越被拒：../ 解析到根目录之外，一律 404")
+    void traversalOutOfTheRootIsRefused() throws Exception {
+        LocalImageStore store = new LocalImageStore(tempDir.resolve("images").toString());
+        // 根目录之外放一个真文件。若校验失效，下面的读会成功 —— 断言才有意义
+        Path outside = tempDir.resolve("secret.txt");
+        Files.writeString(outside, "不该被读到");
+
+        assertThatThrownBy(() -> store.read("../secret.txt"))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("图片不存在");
+        // 也确认它确实存在，否则上面那条断言可能只是因为「文件本来就不在」
+        assertThat(outside).exists();
+    }
+
+    @Test
+    @DisplayName("前缀相似的兄弟目录不算「在根目录之下」—— 所以比较用 Path.startsWith 而不是 String")
+    void aSiblingWithASharedPrefixIsNotInsideTheRoot() throws Exception {
+        LocalImageStore store = new LocalImageStore(tempDir.resolve("data").toString());
+        // "data-x" 的字面前缀包含 "data"，String.startsWith 会放它过去
+        Path sibling = tempDir.resolve("data-x");
+        Files.createDirectories(sibling);
+        Files.writeString(sibling.resolve("f.png"), "同事的图");
+
+        assertThatThrownBy(() -> store.read("../data-x/f.png"))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("图片不存在");
+    }
+
+    @Test
+    @DisplayName("引用为空或文件不存在都答 404，而不是 500")
+    void missingOrBlankReferencesAreNotFound() {
+        LocalImageStore store = new LocalImageStore(tempDir.toString());
+
+        assertThatThrownBy(() -> store.read(null))
+                .isInstanceOf(BizException.class).hasMessageContaining("图片引用为空");
+        assertThatThrownBy(() -> store.read("  "))
+                .isInstanceOf(BizException.class).hasMessageContaining("图片引用为空");
+        assertThatThrownBy(() -> store.read("ab/cd/" + "0".repeat(64) + ".png"))
+                .isInstanceOf(BizException.class).hasMessageContaining("图片不存在");
+    }
+
+    @Test
+    @DisplayName("引用指向一个目录时也算「没有这张图」—— 不把目录当文件读")
+    void aDirectoryIsNotAnImage() throws Exception {
+        LocalImageStore store = new LocalImageStore(tempDir.toString());
+        Files.createDirectories(tempDir.resolve("a3"));
+
+        assertThatThrownBy(() -> store.read("a3"))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("图片不存在");
+    }
 }

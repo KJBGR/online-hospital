@@ -47,6 +47,26 @@ public final class RedisKeys {
     }
 
     /**
+     * 分诊结论缓存。入参是**归一化后症状的 sha256**，不是症状原文。
+     *
+     * 这里收哈希而不是收原文，是为了让本类保持它本来的职责 ——「键名的唯一来源」，
+     * 不带哈希算法。哈希在 {@code TriageService} 里算，用 {@code Hashes.sha256Hex}。
+     *
+     * 键里放哈希而不是原文有两个理由，缺一不可：
+     * <ul>
+     *   <li>键名会被 {@code KEYS} / 监控 / 慢日志原样打印。患者自述属于业务数据，
+     *       而这份缓存对同一症状是**全局共享**的 —— 用原文当键等于把它挂在一个到处都会被看到的位置。</li>
+     *   <li>原文长度不受控（自述可以写几百字），哈希之后键长恒定。</li>
+     * </ul>
+     *
+     * <p><b>缓存的是模型的结论，不是规则命中的结论。</b>规则命中本来就是零成本，
+     * 缓存它只会多一次 Redis 往返和一个失效面 —— 见 {@code TriageService.suggest}。
+     */
+    public static String triageSymptom(String symptomHash) {
+        return PREFIX + "triage:symptom:" + symptomHash;
+    }
+
+    /**
      * Kafka 消费去重，第一层（快路径）。
      *
      * 键里必须带 consumerGroup，与 {@code consumed_message} 表的唯一键

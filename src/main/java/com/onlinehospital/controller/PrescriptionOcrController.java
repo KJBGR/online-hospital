@@ -11,6 +11,9 @@ import com.onlinehospital.security.RateLimit;
 import com.onlinehospital.security.RequireRole;
 import com.onlinehospital.service.consultation.ConsultationService;
 import com.onlinehospital.service.ocr.PrescriptionOcrService;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -36,6 +39,17 @@ import java.util.Map;
  * <b>失败是失败的，不是空的。</b> 识别不出来时返回 {@link ErrorCode#OCR_FAILED}
  * （502），**不返回一个 {@code drugs: []} 的成功响应** —— 后者会被读成
  * 「这张方子上没有药」。这是本接口唯一一条不能改的行为约定。
+ *
+ * <b>{@link #image} 是全仓唯一一个不返回 {@code Result} 的接口，这是刻意的。</b>
+ * 「控制器一律返回 {@code Result<T>}」这条约定（见 {@code Result} 的类注释）针对的是
+ * **业务结果**：一个 JSON 信封里放 {@code code/message/data}，客户端统一拆包。
+ * 而这个接口的产物是**图片字节本身**，它的正确性体现在
+ * {@code Content-Type} 与响应体上，不在 {@code data} 字段里。
+ * 塞进信封只有两种做法，两种都更差：base64 会把 5MB 的图撑成约 6.7MB
+ * （每 3 字节变 4 字符，再加 JSON 转义），而把字节数组当 {@code data} 放进去
+ * 是让 Jackson 默认按 base64 编码 —— 结果一样，只是看不出来。
+ * 所以这里用 {@link ResponseEntity}，把 {@code Content-Type} 交给响应头这个它本来该在的地方。
+ * <b>除这一个之外，不允许再出现第二个。</b> 加第二个之前先问：它返回的到底是什么。
  */
 @RestController
 @RequestMapping("/api/prescriptions/ocr")
@@ -146,6 +160,35 @@ public class PrescriptionOcrController {
     @RequireRole
     public Result<OcrRecordView> detail(@PathVariable Long id) {
         return Result.ok(OcrRecordView.of(ocrService.find(id, CurrentUserHolder.require()), false));
+    }
+
+    /**
+     * 回读当时上传的那张图片。
+     *
+     * <p>上传接口把字节写进了存储目录、库里只留一个 {@code image_ref}，
+     * 在此之前**没有任何接口能把图读回来** —— 医生看到的永远只有识别出来的文字，
+     * 而「模型认错了」和「患者拍糊了」是两种完全不同的结论，只有原图能分辨。
+     *
+     * <p>权限与 {@code GET /api/prescriptions/ocr/{id}} 完全一致（服务层复用同一个
+     * {@code requireVisible}）。图片比识别结果更敏感 —— 一张处方照片上有患者姓名、
+     * 诊断、全部用药 —— 所以这里不新增任何「因为只是张图」的放宽。
+     *
+     * <p>{@code Content-Type} 由服务层按**字节内容**嗅探得出，不取客户端的
+     * {@code Accept}，也不看 {@code image_ref} 的后缀。
+     *
+     * <p>{@code Cache-Control} 必须是 {@code private}：这个 URL 里只有一个自增 id，
+     * 任何共享缓存（公司代理、CDN）按 URL 缓存之后，A 患者的处方照片会被发给 B 患者。
+     * {@code private} 把缓存限制在浏览器本地，配合 {@code no-store} 也不用 ——
+     * 加一小时的上限是为了让医生来回翻记录时不用反复拉同一张图。
+     */
+    @GetMapping("/{id}/image")
+    @RequireRole
+    public ResponseEntity<byte[]> image(@PathVariable Long id) {
+        PrescriptionOcrService.StoredImage image = ocrService.findImage(id, CurrentUserHolder.require());
+        return ResponseEntity.ok()
+                .contentType(MediaType.parseMediaType(image.mediaType()))
+                .header(HttpHeaders.CACHE_CONTROL, "private, max-age=3600")
+                .body(image.bytes());
     }
 
     /** 某位患者的识别历史。 */
