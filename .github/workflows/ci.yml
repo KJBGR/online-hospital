@@ -91,3 +91,41 @@ jobs:
           name: surefire-reports
           path: target/surefire-reports/
           if-no-files-found: ignore
+
+  # 前端单独一个 job，**不并进 test**：它一行基础设施都不需要（不起 Docker、不连 MySQL），
+  # 塞进去只会让那个 25 分钟的 job 再上一个 npm 安装，而两者的失败原因毫无关系 ——
+  # 分开之后「后端红了」和「前端红了」在 check 列表里是两行，不用点进日志分辨。
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v5
+
+      # 版本跟着 frontend/package.json 的 engines 走（^22.18.0 || >=24.12.0），
+      # 而不是随手写个 LTS —— 版本分叉的表现是「本地能装、CI 装不上」，或者反过来。
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      # `npm ci` 而不是 `npm install`：lockfile 是提交进仓库的，ci 会在它和 package.json
+      # 对不上时直接失败，而 install 会「顺手把它改对」—— 那样 CI 绿的是一份没人提交过的依赖树。
+      - name: Install
+        working-directory: frontend
+        run: npm ci
+
+      # 这一步就是后端那个 `mvn -B test` 的对应物，**不是可有可无的打包**：
+      # `build` 走的是 `run-p type-check build-only`，前半段是 `vue-tsc --build` ——
+      # 后端 DTO 的字段名在前端抄错一个字母，在这里就红，而不是等到有人点开那个页面。
+      # 后半段 vite build 顺带守住另一类：import 了一个不存在的文件（比如删掉脚手架残留
+      # 却漏改了引用），类型检查不一定报，打包一定报。
+      #
+      # E2E（`npm run e2e`）**故意不在这里**：它要一个真的跑在 28080 上的后端，
+      # 而本仓库的约定是后端由人显式起（mvn spring-boot:run 会 fork 一个 JVM，
+      # 测试跑完杀掉的是 Maven 进程，fork 出来的那个还占着端口）。这条链现在只在
+      # 本机跑，README 的「前端」一节写明了，不是漏了。
+      - name: Type-check and build
+        working-directory: frontend
+        run: npm run build

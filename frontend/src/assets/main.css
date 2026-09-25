@@ -1,0 +1,105 @@
+/*
+ * 全局样式。
+ *
+ * 脚手架那份已整体替换：它给 #app 加了 max-width 1280 + grid 两栏，
+ * 那是为 Welcome 页准备的，套在中后台布局上会把侧边栏挤变形。
+ */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family: 'Helvetica Neue', Helvetica, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei',
+    Arial, sans-serif;
+  font-size: 14px;
+  color: #303133;
+  background: #f5f7fa;
+  -webkit-font-smoothing: antialiased;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.page {
+  padding: 16px;
+}
+
+.page-title {
+  margin: 0 0 16px;
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.page-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.card-gap {
+  margin-bottom: 16px;
+}
+
+.muted {
+  color: #909399;
+}
+
+.mono {
+  font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace;
+}
+
+/* 会话气泡：靠左右分侧区分发言人 */
+.bubble-row {
+  display: flex;
+  margin-bottom: 12px;
+}
+
+.bubble-row.mine {
+  justify-content: flex-end;
+}
+
+.bubble {
+  max-width: 70%;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: #fff;
+  border: 1px solid #e4e7ed;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.bubble-row.mine .bubble {
+  background: #ecf5ff;
+  border-color: #b3d8ff;
+}
+
+.bubble-meta {
+  margin-top: 4px;
+  font-size: 12px;
+  color: #909399;
+}
+
+.timeline-payload {
+  margin: 4px 0 0;
+  padding: 8px;
+  border-radius: 4px;
+  background: #f5f7fa;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-all;
+}

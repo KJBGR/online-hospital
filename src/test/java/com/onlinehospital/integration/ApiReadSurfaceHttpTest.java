@@ -313,6 +313,71 @@ class ApiReadSurfaceHttpTest extends DevInfraHttpSupport {
         assertThat(missing.getResponse().getStatus()).as(body(missing)).isEqualTo(404);
     }
 
+    // ---------------------------------------------------------------- 科室
+
+    @Test
+    @DisplayName("科室列表：裸数组 + id/code/name，且接口给的 id 就是排班接口要的那个 id")
+    void departmentIdsFromTheApiAreTheOnesTheScheduleApiWants() throws Exception {
+        String token = freshPatient("dept-");
+
+        MvcResult result = mockMvc.perform(authed(get("/api/departments"), token)).andReturn();
+        assertThat(result.getResponse().getStatus()).as(body(result)).isEqualTo(200);
+
+        JsonNode items = json(result).path("data");
+        // 与号源列表同样是**裸数组**：科室就那么几个，没有第二页
+        assertThat(items.isArray()).as("科室列表应当是数组：%s", body(result)).isTrue();
+        // 不断言具体条数：种子里的科室是参考数据，将来加了科室不该让这条红
+        assertThat(items).as("V3 种子里就有科室，一条都读不到说明种子没跑").isNotEmpty();
+
+        JsonNode cardio = null;
+        for (JsonNode item : items) {
+            // 三个字段就是前端下拉框读的那些。多给一个恒为 true 的 enabled 字段没有意义
+            assertThat(fieldNames(item)).containsExactlyInAnyOrder("id", "code", "name");
+            assertThat(item.path("name").asText()).isNotBlank();
+            if ("CARDIO".equals(item.path("code").asText())) {
+                cardio = item;
+            }
+        }
+        assertThat(cardio).as("V3 种子里有 CARDIO 心血管内科").isNotNull();
+
+        // ⚠️ 这条用例存在的全部理由：**科室 id 必须从接口拿，不能写死**。
+        // V3 的 `INSERT INTO department (code, name, enabled)` 不含 id，id 由自增分配，
+        // 配 `ON DUPLICATE KEY UPDATE` —— 所以同一个 code 在不同库里 id 可以不同。
+        // 下面刻意不写 "CARDIO 的 id 是 1"，而是拿接口给的 id 走完「发布号源 → 按该 id 查回来」，
+        // 这正是前端「选科室 → 看号」那一步。写死 id 的代码换一个库会静默指向别的科室。
+        long cardioId = cardio.path("id").asLong();
+        long cardioDoctorId = jdbcTemplate.queryForObject(
+                "SELECT user_id FROM doctor_profile WHERE department_id = ?", Long.class, cardioId);
+
+        ScheduleSlot published = publishSlot(login(ADMIN, ADMIN_PASSWORD), cardioDoctorId, cardioId);
+
+        MvcResult list = mockMvc.perform(authed(get("/api/schedules")
+                .param("departmentId", String.valueOf(cardioId))
+                .param("from", published.workDate().toString())
+                .param("days", "1"), token)).andReturn();
+        assertThat(list.getResponse().getStatus()).as(body(list)).isEqualTo(200);
+
+        boolean found = false;
+        for (JsonNode row : json(list).path("data")) {
+            if (row.path("id").asLong() == published.id()) {
+                found = true;
+                assertThat(row.path("departmentId").asLong())
+                        .as("接口给的科室 id 与号源上的 departmentId 必须是同一套编号")
+                        .isEqualTo(cardioId);
+            }
+        }
+        assertThat(found).as("用接口给的科室 id 发布、再用同一个 id 查，号源必须查得到").isTrue();
+    }
+
+    @Test
+    @DisplayName("科室列表要登录 —— 它不是公开数据")
+    void departmentsRequireAuthentication() throws Exception {
+        // @RequireRole 空参数 = 「已登录即可，不限角色」。空参数**不等于**公开：
+        // 这条断言就是钉住这一点，免得哪天有人把空参数读成「谁都能看」
+        MvcResult anonymous = mockMvc.perform(get("/api/departments")).andReturn();
+        assertThat(anonymous.getResponse().getStatus()).as(body(anonymous)).isEqualTo(401);
+    }
+
     // ---------------------------------------------------------------- helpers
 
     /** 发布出去的一个号源。带上日期是因为号源列表按日期查，光有 id 定位不到它。 */
@@ -321,12 +386,17 @@ class ApiReadSurfaceHttpTest extends DevInfraHttpSupport {
 
     /** 发布一个排班。日期按用例随机撒到十年后，见链路测试里的同类说明。 */
     private ScheduleSlot publishSlot(String adminToken) throws Exception {
+        return publishSlot(adminToken, 9, 5);
+    }
+
+    /** 指定医生与科室的版本：科室 id 由调用方从接口拿，不写死。 */
+    private ScheduleSlot publishSlot(String adminToken, long doctorId, long departmentId) throws Exception {
         LocalDate workDate = LocalDate.of(2031, 1, 1)
                 .plusDays(ThreadLocalRandom.current().nextInt(3650));
 
         MvcResult result = mockMvc.perform(authed(jsonPost("/api/schedules", """
-                {"doctorId":9,"departmentId":5,"workDate":"%s","period":"AM","totalSlots":50}
-                """.formatted(workDate)), adminToken)).andReturn();
+                {"doctorId":%d,"departmentId":%d,"workDate":"%s","period":"AM","totalSlots":50}
+                """.formatted(doctorId, departmentId, workDate)), adminToken)).andReturn();
         assertThat(result.getResponse().getStatus()).as("发布排班失败：%s", body(result)).isEqualTo(200);
         return new ScheduleSlot(json(result).path("data").path("id").asLong(), workDate);
     }

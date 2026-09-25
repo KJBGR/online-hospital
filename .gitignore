@@ -21,3 +21,15 @@ logs/
 
 data/
 *.db
+
+# 前端（frontend/）
+node_modules/
+dist/
+dist-ssr/
+*.local
+coverage/
+# Playwright：报告、失败快照、trace 都是产物，不入库
+playwright-report/
+test-results/
+blob-report/
+playwright/.cache/
