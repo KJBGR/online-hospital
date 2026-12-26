@@ -5,10 +5,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.stereotype.Service;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 /**
@@ -55,10 +57,26 @@ public class TokenBucketRateLimiter {
 
     public TokenBucketRateLimiter(StringRedisTemplate redis) {
         this.redis = redis;
-        DefaultRedisScript<List> tokenBucket = new DefaultRedisScript<>();
-        tokenBucket.setLocation(new ClassPathResource("lua/rate_limit_token_bucket.lua"));
-        tokenBucket.setResultType(List.class);
-        this.script = tokenBucket;
+        this.script = load("lua/rate_limit_token_bucket.lua");
+    }
+
+    /**
+     * 把脚本读成字符串再交给 {@link RedisScript#of}，**不要**用
+     * {@code DefaultRedisScript.setLocation(Resource)}。
+     *
+     * <p>后者每次 {@code execute} 都会调一次 {@code getSha1()}，而 Resource 源的
+     * {@code getSha1()} 不缓存 —— 每次都重新打开 classpath 文件、读完、再算一遍 SHA1。
+     * String 源走 {@code StaticScriptSource}，sha1 算一次就留住。与
+     * {@code SlotStockService} 同一写法，那边 2026-09-24 实测过：Resource 源每次多烧上百微秒。
+     * 限流是每个受限请求都要走的一跳，同样吃这个亏。
+     */
+    private static RedisScript<List> load(String classpathLocation) {
+        try (InputStream in = new ClassPathResource(classpathLocation).getInputStream()) {
+            return RedisScript.of(new String(in.readAllBytes(), StandardCharsets.UTF_8), List.class);
+        } catch (IOException ex) {
+            // 读不出来就没有限流，启动时就该炸
+            throw new IllegalStateException("Lua 脚本读不出来：" + classpathLocation, ex);
+        }
     }
 
     /**
